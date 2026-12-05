@@ -2,19 +2,19 @@
   "schema_version": 1,
   "plugins": [
     {
-      "id": "cpa-account-concurrency",
-      "name": "CPA Account Concurrency",
-      "description": "Cache-aware, per-account hard in-flight concurrency admission for CPA Pro accounts. Prevents upstream calls above the configured account limit and returns typed local capacity errors.",
-      "author": "tsunheimat",
-      "version": "0.1.8",
-      "repository": "https://github.com/tsunheimat/cpa-courrency-plugin",
-      "homepage": "https://github.com/tsunheimat/cpa-courrency-plugin",
+      "id": "cpa-account-concurrency-impace",
+      "name": "CPA 指定账号并发控制",
+      "description": "仅限制明确配置的 CPA 账号；单进程本地计数，无需 Redis，默认不预留热请求槽位。",
+      "author": "impace",
+      "version": "0.1.10",
+      "repository": "https://github.com/impace/cpa-courrency-plugin",
+      "homepage": "https://github.com/impace/cpa-courrency-plugin",
       "license": "MIT",
       "tags": [
         "cpa",
         "concurrency",
         "admission",
-        "prompt-cache"
+        "local-only"
       ]
     }
   ]

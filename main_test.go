@@ -34,6 +34,7 @@ func resetTestState() {
 	hostAuthCallState.mu.Unlock()
 	state.gate.Lock()
 	defer state.gate.Unlock()
+	stopMaintenance()
 	state.mu.Lock()
 	oldRequests := make([]*requestLifecycle, 0, len(state.requests))
 	for _, rs := range state.requests {
@@ -43,27 +44,67 @@ func resetTestState() {
 	for _, rs := range oldRequests {
 		rs.mu.Lock()
 		rs.terminal = true
-		stopHeartbeat(rs)
 		rs.mu.Unlock()
 	}
 	state.mu.Lock()
-	state.cfg = pluginConfig{Enabled: true, MaxConcurrency: 2, WarmReservedSlots: 1, WaitTimeout: 2 * time.Millisecond, Authority: "local"}
-	state.authority = newLocalAuthority()
+	state.cfg = pluginConfig{Enabled: true, MaxConcurrency: 2, AccountLimits: testAccountLimits(2), WarmReservedSlots: 1, WaitTimeout: 2 * time.Millisecond, Authority: "local"}
+	localAuthorityShared = newLocalAuthority()
+	state.authority = localAuthorityShared
 	state.leases = make(map[string]Lease)
 	state.bound = make(map[string]string)
 	state.requests = make(map[string]*requestLifecycle)
+	state.idleRequests.Init()
+	state.pending = make(map[string]pendingReservation)
+	state.admissions = 0
 	state.stopping = false
 	state.uncertain = false
 	state.reloadFence = false
 	state.mu.Unlock()
 }
 
+// Legacy lifecycle tests now opt their fixture accounts into the policy.
+func testAccountLimits(limit int) map[string]int {
+	limits := make(map[string]int)
+	for _, id := range []string{"a", "b", "acct", "acct-stock", "plus", "legacy-acct", "account-secret@example.com", "idle-a", "idle-b", "active", "idle", "local-a", "local-b", "local-c", "strict", "other", "current-account", "old-account"} {
+		limits[id] = limit
+	}
+	return limits
+}
+
+// Exercise the stock host's before-auth -> scheduler header propagation rather
+// than inventing a scheduler RequestID field that the SDK does not provide.
+func schedulerTestPayload(t testing.TB, requestID string, req pluginapi.SchedulerPickRequest) []byte {
+	t.Helper()
+	raw, err := json.Marshal(pluginapi.RequestInterceptRequest{RequestID: requestID, Headers: http.Header(req.Options.Headers)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := interceptBefore(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	var response pluginapi.RequestInterceptResponse
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(env.Result, &response); err != nil || response.Terminate {
+		t.Fatalf("before-auth response = %s, err=%v", out, err)
+	}
+	req.Options.Headers = response.Headers
+	raw, err = json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestPluginRegistrationIncludesRequiredRepositoryMetadata(t *testing.T) {
 	reg := pluginRegistration()
-	if reg.Metadata.GitHubRepository != "https://github.com/tsunheimat/cpa-courrency-plugin" {
+	if reg.Metadata.GitHubRepository != "https://github.com/impace/cpa-courrency-plugin" {
 		t.Fatalf("GitHubRepository = %q", reg.Metadata.GitHubRepository)
 	}
-	if reg.Metadata.Name != pluginID || reg.Metadata.Version != "0.1.8" || reg.Metadata.Author != "tsunheimat" || !reg.Capabilities.Scheduler || !reg.Capabilities.RequestInterceptorEnforcesAdmission {
+	if reg.Metadata.Name != pluginID || reg.Metadata.Version != "0.1.10" || reg.Metadata.Author != "impace" || !reg.Capabilities.Scheduler || !reg.Capabilities.RequestInterceptorEnforcesAdmission {
 		t.Fatalf("registration = %#v", reg)
 	}
 	if !reg.Capabilities.ManagementAPI {
@@ -73,6 +114,7 @@ func TestPluginRegistrationIncludesRequiredRepositoryMetadata(t *testing.T) {
 
 func TestManagementRegistrationAndLiveSnapshotAreReadOnlyAndRedacted(t *testing.T) {
 	resetTestState()
+	state.cfg.AccountLimits = accountLimits{"account-secret@example.com": 2}
 	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
 	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
 	entry := pluginapi.HostAuthFileEntry{ID: "account-secret@example.com", Name: "account.json"}
@@ -86,6 +128,7 @@ func TestManagementRegistrationAndLiveSnapshotAreReadOnlyAndRedacted(t *testing.
 		t.Fatalf("registration = %s", reg)
 	}
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "mgmt", AuthID: "account-secret@example.com"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "mgmt"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -153,42 +196,14 @@ func TestManagementUIContainsAuthenticatedRefreshAndFailureStates(t *testing.T) 
 	if strings.Contains(body, `"in_flight":`) || strings.Contains(body, `"accounts_in_use":`) {
 		t.Fatal("unauthenticated resource embeds live allocation values")
 	}
-	for _, want := range []string{"/v0/management/plugins/cpa-account-concurrency/usage", "Settings", "type=\"password\"", "localStorage", "storageKey", "X-Management-Key", "credentials:'same-origin'", "method:'GET'", "Loading live usage", "Management key required.", "Unable to load live usage", "Management authentication required.", "stale", "aria-live", "All available accounts", "summary-total", "summary-warm", "Total (in-flight / limit)", "Warm reserved (in-flight / reserved)", "a.in_flight+' / '+a.limit", "a.warm_flight+' / '+a.reserved", "Save key", "Clear saved key", "removeItem", "setItem"} {
+	for _, want := range []string{"/v0/management/plugins/" + pluginID + "/usage", "管理认证", "account-limits#management-auth", "sessionStorage", "localStorage", "X-Management-Key", "credentials:'same-origin'", "正在加载实时用量", "无法加载实时用量", "管理认证失败", "aria-live", "summary-total", "summary-warm"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("UI missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"sessionStorage", "?management", "Bearer test-secret", "/v0/management/auth-files", "account-secret@example.com", "user@example.com", "available_capacity", "Configured limit", "In flight", "Warm in flight", "General in flight"} {
+	for _, forbidden := range []string{"type=\"password\"", "使用密钥并加载", "?management", "Bearer test-secret", "/v0/management/auth-files", "account-secret@example.com", "user@example.com", "available_capacity", "Configured limit", "In flight", "Warm in flight", "General in flight"} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("UI contains forbidden credential material %q", forbidden)
-		}
-	}
-}
-
-func TestManagementUIKeyLifecycleAndAuthFailureHandling(t *testing.T) {
-	body := string(managementHTMLAuthenticated)
-	cases := []struct {
-		name string
-		want []string
-	}{
-		{name: "first run requires key", want: []string{"const authKey=readKey();if(!authKey)", "Management key required. Save a key in Settings"}},
-		{name: "save and reload use", want: []string{"localStorage.getItem(storageKey)", "localStorage.setItem(storageKey,value)", "keyInput.value=readKey()", "headers:{'X-Management-Key':authKey}"}},
-		{name: "update", want: []string{"keyInput.value.trim()", "writeKey(value)", "Management key saved for this browser."}},
-		{name: "clear", want: []string{"localStorage.removeItem(storageKey)", "keyInput.value=''", "Saved Management key cleared."}},
-		{name: "401 and 403", want: []string{"r.status===401||r.status===403", "Management authentication required."}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, want := range tc.want {
-				if !strings.Contains(body, want) {
-					t.Errorf("UI missing %q", want)
-				}
-			}
-		})
-	}
-	for _, forbidden := range []string{"?key=", "?management", "Authorization: Bearer", "console.log", "console.error"} {
-		if strings.Contains(body, forbidden) {
-			t.Errorf("UI contains unsafe credential path %q", forbidden)
 		}
 	}
 }
@@ -507,6 +522,7 @@ func TestAccountUsageJSONUsesUIContract(t *testing.T) {
 
 func TestAvailableIdleAccountsAreIncludedInSnapshot(t *testing.T) {
 	resetTestState()
+	state.cfg.AccountLimits = accountLimits{"idle-a": 2, "idle-b": 2}
 	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
 	t.Cleanup(func() {
 		hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout
@@ -544,6 +560,7 @@ func TestAvailableIdleAccountsAreIncludedInSnapshot(t *testing.T) {
 
 func TestAvailableMixedActiveAndIdleAccountsAreIncludedInSnapshot(t *testing.T) {
 	resetTestState()
+	state.cfg.AccountLimits = accountLimits{"active": 2, "idle": 2}
 	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
 	t.Cleanup(func() {
 		hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout
@@ -591,76 +608,7 @@ func TestAvailableMixedActiveAndIdleAccountsAreIncludedInSnapshot(t *testing.T) 
 	}
 }
 
-type observabilityRedis struct {
-	mu    sync.Mutex
-	usage map[string][2]int64
-	calls []string
-	err   error
-}
-
-func (r *observabilityRedis) Eval(_ context.Context, script string, keys []string, _ ...any) (any, error) {
-	if script != redisSnapshotScript {
-		return []any{int64(0), int64(0), int64(0)}, nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.err != nil {
-		return nil, r.err
-	}
-	if len(keys) != 1 {
-		return nil, errors.New("snapshot key missing")
-	}
-	r.calls = append(r.calls, keys[0])
-	u := r.usage[keys[0]]
-	return []any{u[0], u[1], int64(0)}, nil
-}
-
-func TestRedisAvailableAccountsUseHostListingAndShowZeroUsage(t *testing.T) {
-	resetTestState()
-	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
-	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
-	entries := []pluginapi.HostAuthFileEntry{{ID: "redis-active", Email: "active@example.com"}, {ID: "redis-idle", Name: "idle.json"}}
-	raw, _ := json.Marshal(envelope{OK: true, Result: mustJSON(hostAuthListResponse{Files: entries})})
-	hostAuthInvoker = func() hostAuthListCallResult { return hostAuthListCallResult{raw: raw} }
-	fake := &observabilityRedis{usage: make(map[string][2]int64)}
-	a := newRedisAuthority(fake, "obs")
-	activeKey := a.key(accountKey("cpa", "redis-active"))
-	fake.usage[activeKey] = [2]int64{2, 1}
-	state.mu.Lock()
-	state.cfg.MaxConcurrency, state.cfg.WarmReservedSlots, state.cfg.Authority = 5, 2, "redis"
-	state.authority = a
-	state.mu.Unlock()
-
-	snapshot := readConcurrencySnapshot(context.Background())
-	if snapshot.Stale || snapshot.Error != "" {
-		t.Fatalf("redis snapshot unexpectedly stale: %#v", snapshot)
-	}
-	if snapshot.InFlight != 2 || snapshot.WarmInFlight != 1 || len(snapshot.Accounts) != 2 {
-		t.Fatalf("redis snapshot = %#v", snapshot)
-	}
-	if snapshot.Summary.Total.InFlight != 2 || snapshot.Summary.Total.Limit != 10 || snapshot.Summary.WarmReserved.InFlight != 1 || snapshot.Summary.WarmReserved.Reserved != 4 {
-		t.Fatalf("redis summary = %#v", snapshot.Summary)
-	}
-	for _, account := range snapshot.Accounts {
-		switch account.Label {
-		case "active@example.com":
-			if account.InFlight != 2 || account.WarmFlight != 1 || account.Limit != 5 || account.Reserved != 2 {
-				t.Fatalf("redis active row = %#v", account)
-			}
-		case "idle.json":
-			if account.InFlight != 0 || account.WarmFlight != 0 {
-				t.Fatalf("redis idle row = %#v", account)
-			}
-		default:
-			t.Fatalf("unexpected redis row = %#v", account)
-		}
-	}
-	if len(fake.calls) != 2 {
-		t.Fatalf("redis snapshot calls = %v, want one per listed account", fake.calls)
-	}
-}
-
-func TestLocalSnapshotFiltersUnavailableRowsAndSumsAvailableOnly(t *testing.T) {
+func TestLocalSnapshotIncludesConfiguredUnavailableRowsWithExplicitStatus(t *testing.T) {
 	resetTestState()
 	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
 	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
@@ -672,7 +620,7 @@ func TestLocalSnapshotFiltersUnavailableRowsAndSumsAvailableOnly(t *testing.T) {
 	raw := mustJSON(envelope{OK: true, Result: mustJSON(hostAuthListResponse{Files: entries})})
 	hostAuthInvoker = func() hostAuthListCallResult { return hostAuthListCallResult{raw: raw} }
 	state.mu.Lock()
-	state.cfg.MaxConcurrency, state.cfg.WarmReservedSlots = 3, 1
+	state.cfg.AccountLimits, state.cfg.WarmReservedSlots = accountLimits{"local-a": 3, "local-b": 3, "local-c": 3}, 1
 	state.mu.Unlock()
 	a := state.authority.(*localAuthority)
 	lease, err := a.Acquire(context.Background(), accountKey("cpa", "local-a"), 3, 1, classWarm)
@@ -681,52 +629,23 @@ func TestLocalSnapshotFiltersUnavailableRowsAndSumsAvailableOnly(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = a.Release(context.Background(), lease) })
 	snapshot := readConcurrencySnapshot(context.Background())
-	if snapshot.Stale || len(snapshot.Accounts) != 1 {
-		t.Fatalf("local filtered snapshot = %#v", snapshot)
+	if snapshot.Stale || len(snapshot.Accounts) != 3 {
+		t.Fatalf("configured snapshot = %#v", snapshot)
 	}
 	if snapshot.Accounts[0].Label != "usable-401.json" || snapshot.Accounts[0].InFlight != 1 {
 		t.Fatalf("local available row = %#v", snapshot.Accounts[0])
 	}
-	if snapshot.Summary.Total.InFlight != 1 || snapshot.Summary.Total.Limit != 3 || snapshot.Summary.WarmReserved.InFlight != 1 || snapshot.Summary.WarmReserved.Reserved != 1 {
-		t.Fatalf("local available summary = %#v", snapshot.Summary)
+	if snapshot.Accounts[1].Availability != "unavailable" || snapshot.Accounts[2].Availability != "disabled" {
+		t.Fatalf("availability was invented: %#v", snapshot.Accounts)
 	}
-}
-
-func TestRedisSnapshotFiltersUnavailableRowsAndSumsAvailableOnly(t *testing.T) {
-	resetTestState()
-	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
-	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
-	entries := []pluginapi.HostAuthFileEntry{
-		{ID: "redis-a", Email: "usable@example.com", Status: "ready"},
-		{ID: "redis-b", Name: "authentication-failure-status.json", Status: "Authentication Failure"},
-		{ID: "redis-c", Name: "authentication-failure-message.json", StatusMessage: " authentication failure "},
-	}
-	raw := mustJSON(envelope{OK: true, Result: mustJSON(hostAuthListResponse{Files: entries})})
-	hostAuthInvoker = func() hostAuthListCallResult { return hostAuthListCallResult{raw: raw} }
-	fake := &observabilityRedis{usage: make(map[string][2]int64)}
-	a := newRedisAuthority(fake, "filtered")
-	fake.usage[a.key(accountKey("cpa", "redis-a"))] = [2]int64{2, 1}
-	state.mu.Lock()
-	state.cfg.MaxConcurrency, state.cfg.WarmReservedSlots, state.cfg.Authority = 4, 2, "redis"
-	state.authority = a
-	state.mu.Unlock()
-	snapshot := readConcurrencySnapshot(context.Background())
-	if snapshot.Stale || len(snapshot.Accounts) != 1 {
-		t.Fatalf("redis filtered snapshot = %#v", snapshot)
-	}
-	if snapshot.Accounts[0].Label != "usable@example.com" || snapshot.Accounts[0].InFlight != 2 || snapshot.Accounts[0].WarmFlight != 1 {
-		t.Fatalf("redis available row = %#v", snapshot.Accounts[0])
-	}
-	if snapshot.Summary.Total.InFlight != 2 || snapshot.Summary.Total.Limit != 4 || snapshot.Summary.WarmReserved.InFlight != 1 || snapshot.Summary.WarmReserved.Reserved != 2 {
-		t.Fatalf("redis available summary = %#v", snapshot.Summary)
-	}
-	if len(fake.calls) != 1 {
-		t.Fatalf("redis snapshot queried filtered accounts: %v", fake.calls)
+	if snapshot.Summary.Total.InFlight != 1 || snapshot.Summary.Total.Limit != 9 || snapshot.Summary.WarmReserved.InFlight != 1 || snapshot.Summary.WarmReserved.Reserved != 3 {
+		t.Fatalf("configured summary = %#v", snapshot.Summary)
 	}
 }
 
 func TestAccountListFailureNeverClaimsAvailableRows(t *testing.T) {
 	resetTestState()
+	state.cfg.AccountLimits = accountLimits{"hidden": 2}
 	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
 	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
 	hostAuthInvoker = func() hostAuthListCallResult { return hostAuthListCallResult{code: 7} }
@@ -737,47 +656,27 @@ func TestAccountListFailureNeverClaimsAvailableRows(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = a.Release(context.Background(), lease) })
 	snapshot := readConcurrencySnapshot(context.Background())
-	if !snapshot.Stale || snapshot.Error == "" || len(snapshot.Accounts) != 0 {
+	if snapshot.Stale || snapshot.MetadataWarning == "" || len(snapshot.Accounts) != 1 || snapshot.Accounts[0].Availability != "unknown" {
 		t.Fatalf("failed host list snapshot = %#v", snapshot)
 	}
 	if snapshot.InFlight != 1 || snapshot.WarmInFlight != 1 {
 		t.Fatalf("local usage was not retained truthfully = %#v", snapshot)
 	}
-}
-
-func TestRedisAuthorityReadFailureLeavesRowsUnknown(t *testing.T) {
-	resetTestState()
-	oldInvoker, oldTimeout := hostAuthInvoker, hostAuthTimeout
-	t.Cleanup(func() { hostAuthInvoker, hostAuthTimeout = oldInvoker, oldTimeout; resetTestState() })
-	entry := pluginapi.HostAuthFileEntry{ID: "redis-fail", Name: "redis-fail.json"}
-	raw, _ := json.Marshal(envelope{OK: true, Result: mustJSON(hostAuthListResponse{Files: []pluginapi.HostAuthFileEntry{entry}})})
-	hostAuthInvoker = func() hostAuthListCallResult { return hostAuthListCallResult{raw: raw} }
-	a := newRedisAuthority(&observabilityRedis{usage: make(map[string][2]int64), err: errors.New("redis down")}, "obs")
-	state.mu.Lock()
-	state.cfg.Authority = "redis"
-	state.authority = a
-	state.mu.Unlock()
-	snapshot := readConcurrencySnapshot(context.Background())
-	if !snapshot.Stale || snapshot.AuthorityState != "unavailable" || len(snapshot.Accounts) != 0 {
-		t.Fatalf("failed authority snapshot = %#v", snapshot)
+	if snapshot.Summary.Total.InFlight != 1 || snapshot.Summary.Total.Limit != 2 {
+		t.Fatalf("metadata failure hid configured local usage = %#v", snapshot.Summary)
 	}
 }
 
-func TestManagementSnapshotReportsAuthorityUnavailableWithoutSecrets(t *testing.T) {
+func TestManagementSnapshotReportsUnavailableLocalAuthority(t *testing.T) {
 	resetTestState()
 	state.mu.Lock()
 	state.authority = nil
-	state.cfg.RedisPassword = "do-not-leak"
-	state.cfg.Authority = "redis"
 	state.uncertain = true
 	state.mu.Unlock()
 	request, _ := json.Marshal(managementRPCRequest{ManagementRequest: pluginapi.ManagementRequest{Method: http.MethodGet, Path: managementUsagePath}})
 	out, err := handleMethod(pluginabi.MethodManagementHandle, request)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if strings.Contains(string(out), "do-not-leak") {
-		t.Fatalf("snapshot leaked configuration secret: %s", out)
 	}
 	var env envelope
 	if err := json.Unmarshal(out, &env); err != nil {
@@ -814,15 +713,17 @@ func TestManagementSnapshotRaceSafe(t *testing.T) {
 func TestHotReloadFailsClosedUntilInflightLeaseCompletes(t *testing.T) {
 	resetTestState()
 	first, _ := json.Marshal(testRequestInterceptRequest{RequestID: "reload", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "reload"}))
 	if _, err := interceptAfter(first); err != nil {
 		t.Fatal(err)
 	}
 	cliproxyPluginShutdown()
-	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("authority: local\nmax_concurrency: 1\nwait_timeout: 1ms\n")})
+	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("authority: local\naccount_limits: {acct: 1}\nwait_timeout: 1ms\n")})
 	if err := configure(config); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := json.Marshal(testRequestInterceptRequest{RequestID: "new", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "new"}))
 	out, err := interceptAfter(second)
 	if err != nil {
 		t.Fatal(err)
@@ -836,17 +737,25 @@ func TestHotReloadFailsClosedUntilInflightLeaseCompletes(t *testing.T) {
 	if !rejected.Terminate {
 		t.Fatal("reload admitted overlapping lease")
 	}
-	if _, err := complete([]byte(`{"request_id":"reload"}`)); err != nil {
+	if _, err := complete([]byte(`{"RequestID":"reload"}`)); err != nil {
 		t.Fatal(err)
 	}
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "new"}))
 	if _, err := interceptAfter(second); err != nil {
 		t.Fatal(err)
+	}
+	state.mu.Lock()
+	admitted := state.leases["new"].Token != ""
+	state.mu.Unlock()
+	if !admitted {
+		t.Fatal("late completion did not clear the shutdown fence")
 	}
 }
 
 func TestPluginQuiesceDrainsInflightLeaseAndFencesAdmission(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "drain", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "drain"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -860,6 +769,7 @@ func TestPluginQuiesceDrainsInflightLeaseAndFencesAdmission(t *testing.T) {
 	// Quiescing must stop new work while allowing the old request to complete.
 	time.Sleep(10 * time.Millisecond)
 	newRaw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "new", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "new"}))
 	out, err := interceptAfter(newRaw)
 	if err != nil {
 		t.Fatal(err)
@@ -894,6 +804,7 @@ func TestPluginQuiesceDrainsInflightLeaseAndFencesAdmission(t *testing.T) {
 func TestPluginQuiesceTimeoutLeavesAuthorityFenced(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "stuck", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "stuck"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -902,6 +813,7 @@ func TestPluginQuiesceTimeoutLeavesAuthorityFenced(t *testing.T) {
 		t.Fatalf("quiesce error = %v, want deadline exceeded", err)
 	}
 	newRaw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "after-timeout", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "after-timeout"}))
 	out, err := interceptAfter(newRaw)
 	if err != nil {
 		t.Fatal(err)
@@ -915,25 +827,17 @@ func TestPluginQuiesceTimeoutLeavesAuthorityFenced(t *testing.T) {
 	}
 }
 
-func TestRedisReconfigureSwapsMaterialClientConfigWhenIdle(t *testing.T) {
+func TestRedisAuthorityIsRejectedByLocalOnlyFork(t *testing.T) {
 	resetTestState()
-	first, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("authority: redis\nredis_addr: 127.0.0.1:6379\nredis_password: one\nredis_db: 1\nredis_prefix: first\n")})
-	if err := configure(first); err != nil {
-		t.Fatal(err)
-	}
-	second, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("authority: redis\nredis_addr: 127.0.0.1:6380\nredis_password: two\nredis_db: 2\nredis_prefix: second\n")})
-	if err := configure(second); err != nil {
-		t.Fatal(err)
+	raw, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("authority: redis\nredis_addr: 127.0.0.1:6379\n")})
+	if err := configure(raw); err == nil || !strings.Contains(err.Error(), "only authority: local") {
+		t.Fatalf("configure error = %v, want local-only rejection", err)
 	}
 	state.mu.Lock()
-	a, ok := state.authority.(*redisAuthority)
+	_, ok := state.authority.(*localAuthority)
 	state.mu.Unlock()
 	if !ok {
 		t.Fatalf("authority type = %T", state.authority)
-	}
-	client, ok := a.client.(redisNetClient)
-	if !ok || client.addr != "127.0.0.1:6380" || client.password != "two" || client.db != 2 || a.prefix != "second" {
-		t.Fatalf("redis authority = %#v client=%#v", a, a.client)
 	}
 }
 
@@ -942,7 +846,6 @@ type countingAuthority struct {
 	mu       sync.Mutex
 	acquires int
 	releases int
-	renews   int
 }
 
 func (a *countingAuthority) Acquire(ctx context.Context, key string, limit, reserved int, class requestClass) (Lease, error) {
@@ -957,13 +860,6 @@ func (a *countingAuthority) Release(ctx context.Context, l Lease) error {
 	a.mu.Unlock()
 	return a.localAuthority.Release(ctx, l)
 }
-func (a *countingAuthority) Renew(ctx context.Context, l Lease) error {
-	a.mu.Lock()
-	a.renews++
-	a.mu.Unlock()
-	return a.localAuthority.Renew(ctx, l)
-}
-
 func TestLocalAuthorityHardCapAndExactlyOnceRelease(t *testing.T) {
 	a := newLocalAuthority()
 	first, err := a.Acquire(context.Background(), "a", 2, 1, classWarm)
@@ -1005,7 +901,7 @@ func TestWarmReservationAndColdFairSelection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	chosen, err := chooseCandidate(context.Background(), a, []string{"a", "b"}, 4, 1, classCold)
+	chosen, selectedLease, err := chooseAndReserve(context.Background(), a, []string{"a", "b"}, pluginConfig{AccountLimits: map[string]int{"a": 4, "b": 4}, WarmReservedSlots: 1}, classCold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1013,6 +909,9 @@ func TestWarmReservationAndColdFairSelection(t *testing.T) {
 		t.Fatalf("cold selection = %q, want b", chosen)
 	}
 	if err = a.Release(context.Background(), warm); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Release(context.Background(), selectedLease); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1025,12 +924,12 @@ func TestSchedulerRejectsFullCapacityAndPreservesStrictAffinity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	raw, _ := json.Marshal(pluginapi.SchedulerPickRequest{Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"pinned_auth_id": "strict"}}, Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "strict"}, {ID: "other"}}})
+	raw := schedulerTestPayload(t, "strict-full", pluginapi.SchedulerPickRequest{Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"pinned_auth_id": "strict"}}, Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "strict"}, {ID: "other"}}})
 	if _, err := schedulerPick(raw); err == nil {
 		t.Fatal("strict full scheduler unexpectedly succeeded")
 	}
 	resetTestState()
-	raw, _ = json.Marshal(pluginapi.SchedulerPickRequest{Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"pinned_auth_id": "strict"}}, Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "strict"}, {ID: "other"}}})
+	raw = schedulerTestPayload(t, "strict-free", pluginapi.SchedulerPickRequest{Options: pluginapi.SchedulerOptions{Metadata: map[string]any{"pinned_auth_id": "strict"}}, Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "strict"}, {ID: "other"}}})
 	out, err := schedulerPick(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1047,14 +946,17 @@ func TestSchedulerRejectsFullCapacityAndPreservesStrictAffinity(t *testing.T) {
 func TestSelectedAccountBindingTransferAndCompletionRelease(t *testing.T) {
 	resetTestState()
 	before, _ := json.Marshal(testRequestInterceptRequest{RequestID: "r1", AuthID: "a"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r1"}))
 	if _, err := interceptAfter(before); err != nil {
 		t.Fatal(err)
 	}
 	same, _ := json.Marshal(testRequestInterceptRequest{RequestID: "r1", AuthID: "a"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r1"}))
 	if _, err := interceptAfter(same); err != nil {
 		t.Fatal(err)
 	}
 	transfer, _ := json.Marshal(testRequestInterceptRequest{RequestID: "r1", AuthID: "b"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r1"}))
 	if _, err := interceptAfter(transfer); err != nil {
 		t.Fatal(err)
 	}
@@ -1075,6 +977,7 @@ func TestSelectedAccountBindingTransferAndCompletionRelease(t *testing.T) {
 func TestFailedFailoverDoesNotLeaveStaleLeaseBinding(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "r2", AuthID: "a"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r2"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -1088,6 +991,7 @@ func TestFailedFailoverDoesNotLeaveStaleLeaseBinding(t *testing.T) {
 		}
 	}
 	raw, _ = json.Marshal(testRequestInterceptRequest{RequestID: "r2", AuthID: "b"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r2"}))
 	out, err := interceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1100,6 +1004,7 @@ func TestFailedFailoverDoesNotLeaveStaleLeaseBinding(t *testing.T) {
 		t.Fatal("full failover account was not rejected")
 	}
 	raw, _ = json.Marshal(testRequestInterceptRequest{RequestID: "r2", AuthID: "a"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r2"}))
 	out, err = interceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1137,9 +1042,9 @@ func TestAuthorityFailureFailsClosed(t *testing.T) {
 	resetTestState()
 	state.mu.Lock()
 	state.authority = nil
-	state.cfg.Authority = "redis"
 	state.mu.Unlock()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "r", AuthID: "a"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "r"}))
 	out, err := interceptAfter(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -1156,6 +1061,7 @@ func TestAuthorityFailureFailsClosed(t *testing.T) {
 func TestSelectedAuthMetadataIsColdUnlessVerifiedBinding(t *testing.T) {
 	resetTestState()
 	selected, _ := json.Marshal(testRequestInterceptRequest{RequestID: "cold", AuthID: "acct", Metadata: map[string]any{"selected_auth_id": "acct"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "cold"}))
 	if _, err := interceptAfter(selected); err != nil {
 		t.Fatal(err)
 	}
@@ -1166,6 +1072,7 @@ func TestSelectedAuthMetadataIsColdUnlessVerifiedBinding(t *testing.T) {
 	}
 	state.mu.Unlock()
 	verified, _ := json.Marshal(testRequestInterceptRequest{RequestID: "warm", AuthID: "acct", Metadata: map[string]any{"cache_auth_id": "acct", "cache_verified": true}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "warm"}))
 	if _, err := interceptAfter(verified); err != nil {
 		t.Fatal(err)
 	}
@@ -1179,6 +1086,7 @@ func TestSelectedAuthMetadataIsColdUnlessVerifiedBinding(t *testing.T) {
 func TestPinnedAuthIsWarm(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "pinned", AuthID: "acct", Metadata: map[string]any{"pinned_auth_id": "acct"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "pinned"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -1192,10 +1100,12 @@ func TestPinnedAuthIsWarm(t *testing.T) {
 func TestVerifiedBindingDoesNotMakeColdFailoverWarm(t *testing.T) {
 	resetTestState()
 	first, _ := json.Marshal(testRequestInterceptRequest{RequestID: "retry", AuthID: "a", Metadata: map[string]any{"cache_auth_id": "a", "cache_verified": true}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "retry"}))
 	if _, err := interceptAfter(first); err != nil {
 		t.Fatal(err)
 	}
 	retry, _ := json.Marshal(testRequestInterceptRequest{RequestID: "retry", AuthID: "b", Metadata: map[string]any{"cache_auth_id": "a", "cache_verified": true, "selected_auth_id": "b"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "retry"}))
 	if _, err := interceptAfter(retry); err != nil {
 		t.Fatal(err)
 	}
@@ -1210,17 +1120,6 @@ type typedCapacityAuthority struct {
 	*localAuthority
 	mu   sync.Mutex
 	full bool
-}
-
-type renewalFailureAuthority struct {
-	*countingAuthority
-}
-
-func (a *renewalFailureAuthority) Renew(context.Context, Lease) error {
-	a.mu.Lock()
-	a.renews++
-	a.mu.Unlock()
-	return errors.New("renew transport failed")
 }
 
 func (a *typedCapacityAuthority) Acquire(ctx context.Context, key string, limit, reserved int, class requestClass) (Lease, error) {
@@ -1245,6 +1144,7 @@ func TestCapacityRejectionDoesNotPoisonAuthorityAndRecoversAfterRelease(t *testi
 	state.authority = a
 	state.mu.Unlock()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "capacity-1", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "capacity-1"}))
 	for i := 0; i < 2; i++ {
 		out, err := interceptAfter(raw)
 		if err != nil {
@@ -1307,10 +1207,12 @@ func TestEmptyRequestIDIsRejectedWithoutLease(t *testing.T) {
 func TestAuthIDWhitespaceAliasIsStable(t *testing.T) {
 	resetTestState()
 	first, _ := json.Marshal(testRequestInterceptRequest{RequestID: "alias", AuthID: " acct "})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "alias"}))
 	if _, err := interceptAfter(first); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := json.Marshal(testRequestInterceptRequest{RequestID: "alias", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "alias"}))
 	if _, err := interceptAfter(second); err != nil {
 		t.Fatal(err)
 	}
@@ -1327,7 +1229,7 @@ func TestStockSelectedAuthMetadataDrivesSharedAccountAdmissionAndRelease(t *test
 	a := &countingAuthority{localAuthority: base}
 	state.mu.Lock()
 	state.authority = a
-	state.cfg.MaxConcurrency = 1
+	state.cfg.AccountLimits = testAccountLimits(1)
 	state.cfg.WarmReservedSlots = 0
 	state.cfg.WaitTimeout = 2 * time.Millisecond
 	state.mu.Unlock()
@@ -1335,10 +1237,12 @@ func TestStockSelectedAuthMetadataDrivesSharedAccountAdmissionAndRelease(t *test
 	// This is the stock CPA post-auth shape: no AuthID field, with the selected
 	// account carried in request metadata.
 	first, _ := json.Marshal(testRequestInterceptRequest{RequestID: "stock-1", Model: "model-a", Metadata: map[string]any{"selected_auth_id": "acct-stock"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "stock-1"}))
 	if _, err := interceptAfter(first); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := json.Marshal(testRequestInterceptRequest{RequestID: "stock-2", Model: "model-b", Metadata: map[string]any{"selected_auth_id": "acct-stock"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "stock-2"}))
 	out, err := interceptAfter(second)
 	if err != nil {
 		t.Fatal(err)
@@ -1376,6 +1280,7 @@ func TestStockSelectedAuthMetadataDrivesSharedAccountAdmissionAndRelease(t *test
 func TestExplicitAuthIDCompatibilityAndIdentityFailuresFailClosed(t *testing.T) {
 	resetTestState()
 	legacy, _ := json.Marshal(testRequestInterceptRequest{RequestID: "legacy", AuthID: "legacy-acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "legacy"}))
 	if _, err := interceptAfter(legacy); err != nil {
 		t.Fatal(err)
 	}
@@ -1422,94 +1327,6 @@ func TestExplicitAuthIDCompatibilityAndIdentityFailuresFailClosed(t *testing.T) 
 	}
 }
 
-func TestRenewalFailureFencesUntilCompletion(t *testing.T) {
-	resetTestState()
-	base := &countingAuthority{localAuthority: newLocalAuthority()}
-	a := &renewalFailureAuthority{countingAuthority: base}
-	state.mu.Lock()
-	state.authority = a
-	state.mu.Unlock()
-	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "fenced", AuthID: "acct"})
-	if _, err := interceptAfter(raw); err != nil {
-		t.Fatal(err)
-	}
-	state.mu.Lock()
-	rs := state.requests["fenced"]
-	state.mu.Unlock()
-	startHeartbeatWithInterval(rs, a, rs.lease, time.Millisecond)
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		rs.mu.Lock()
-		fenced := rs.fenced
-		rs.mu.Unlock()
-		if fenced {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	rs.mu.Lock()
-	fenced := rs.fenced
-	rs.mu.Unlock()
-	if !fenced {
-		t.Fatal("renewal failure did not fence request")
-	}
-	state.mu.Lock()
-	uncertain, leaseCount := state.uncertain, len(state.leases)
-	if !uncertain || leaseCount != 1 {
-		state.mu.Unlock()
-		t.Fatalf("fenced state uncertain=%v leases=%d", uncertain, leaseCount)
-	}
-	state.mu.Unlock()
-	completion, _ := json.Marshal(pluginapi.RequestCompletion{RequestID: "fenced"})
-	if _, err := complete(completion); err != nil {
-		t.Fatal(err)
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if len(state.leases) != 0 {
-		t.Fatalf("lease retained after fenced completion: %d", len(state.leases))
-	}
-}
-
-type renewalFenceAuthority struct {
-	*renewalFailureAuthority
-	fenced chan Lease
-}
-
-func (a *renewalFenceAuthority) Fence(_ context.Context, lease Lease) error {
-	select {
-	case a.fenced <- lease:
-	default:
-	}
-	return nil
-}
-
-func TestRenewalLossAttemptsDistributedFence(t *testing.T) {
-	resetTestState()
-	base := &countingAuthority{localAuthority: newLocalAuthority()}
-	a := &renewalFenceAuthority{renewalFailureAuthority: &renewalFailureAuthority{countingAuthority: base}, fenced: make(chan Lease, 1)}
-	state.mu.Lock()
-	state.authority = a
-	state.mu.Unlock()
-	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "fence-distributed", AuthID: "acct"})
-	if _, err := interceptAfter(raw); err != nil {
-		t.Fatal(err)
-	}
-	state.mu.Lock()
-	rs := state.requests["fence-distributed"]
-	lease := rs.lease
-	state.mu.Unlock()
-	startHeartbeatWithInterval(rs, a, lease, time.Millisecond)
-	select {
-	case got := <-a.fenced:
-		if got.Token != lease.Token {
-			t.Fatalf("fenced token = %q, want %q", got.Token, lease.Token)
-		}
-	case <-time.After(200 * time.Millisecond):
-		t.Fatal("renewal loss did not invoke distributed fence")
-	}
-}
-
 type deadlineAuthority struct {
 	deadlineSeen bool
 }
@@ -1521,22 +1338,20 @@ func (a *deadlineAuthority) Snapshot(ctx context.Context, _ string, _, _ int) (U
 func (a *deadlineAuthority) Acquire(context.Context, string, int, int, requestClass) (Lease, error) {
 	return Lease{}, ErrAuthorityUnavailable
 }
+func (a *deadlineAuthority) TryAcquire(context.Context, string, int, int, requestClass) (Lease, error) {
+	return Lease{}, ErrAuthorityUnavailable
+}
 func (a *deadlineAuthority) Release(ctx context.Context, _ Lease) error {
 	_, a.deadlineSeen = ctx.Deadline()
 	return ErrAuthorityUnavailable
 }
-func (a *deadlineAuthority) Renew(ctx context.Context, _ Lease) error {
-	_, a.deadlineSeen = ctx.Deadline()
-	return ErrAuthorityUnavailable
-}
-
 func TestSchedulerAuthorityCallHasDeadline(t *testing.T) {
 	resetTestState()
 	a := &deadlineAuthority{}
 	state.mu.Lock()
 	state.authority = a
 	state.mu.Unlock()
-	raw, _ := json.Marshal(pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "acct"}}})
+	raw := schedulerTestPayload(t, "deadline", pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "acct"}}})
 	if _, err := schedulerPick(raw); err == nil {
 		t.Fatal("scheduler unexpectedly admitted with unavailable authority")
 	}
@@ -1548,11 +1363,12 @@ func TestSchedulerAuthorityCallHasDeadline(t *testing.T) {
 func TestReconfigureDoesNotClearUncertaintyWithTrackedLease(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "uncertain", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "uncertain"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
 	markAuthorityUncertain()
-	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("max_concurrency: 2\nwait_timeout: 1ms\nauthority: local\n")})
+	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("account_limits: {acct: 2, plus: 2}\nwait_timeout: 1ms\nauthority: local\n")})
 	if err := configure(config); err != nil {
 		t.Fatal(err)
 	}
@@ -1566,7 +1382,8 @@ func TestReconfigureDoesNotClearUncertaintyWithTrackedLease(t *testing.T) {
 func TestReconfigureShutdownAndLateCallbacksRaceSafely(t *testing.T) {
 	resetTestState()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "race", AuthID: "acct"})
-	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("max_concurrency: 2\nwait_timeout: 1ms\nauthority: local\n")})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "race"}))
+	config, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("account_limits: {acct: 2, plus: 2}\nwait_timeout: 1ms\nauthority: local\n")})
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(3)
@@ -1576,7 +1393,7 @@ func TestReconfigureShutdownAndLateCallbacksRaceSafely(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = complete([]byte(`{"request_id":"race"}`))
+			_, _ = complete([]byte(`{"RequestID":"race"}`))
 		}()
 		go func() {
 			defer wg.Done()
@@ -1592,8 +1409,8 @@ func TestReconfigureShutdownAndLateCallbacksRaceSafely(t *testing.T) {
 	<-shutdownDone
 }
 
-func TestDefaultReservationFormula(t *testing.T) {
-	for limit, want := range map[int]int{1: 0, 2: 1, 5: 1, 6: 2, 10: 2} {
+func TestWarmReservationDefaultsToDisabled(t *testing.T) {
+	for _, limit := range []int{1, 2, 5, 6, 10} {
 		resetTestState()
 		raw, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("max_concurrency: " + fmt.Sprint(limit) + "\nwait_timeout: 10ms\n")})
 		if err := configure(raw); err != nil {
@@ -1602,9 +1419,232 @@ func TestDefaultReservationFormula(t *testing.T) {
 		state.mu.Lock()
 		got := state.cfg.WarmReservedSlots
 		state.mu.Unlock()
-		if got != want {
-			t.Fatalf("limit %d reservation = %d, want %d", limit, got, want)
+		if got != 0 {
+			t.Fatalf("limit %d reservation = %d, want 0", limit, got)
 		}
+	}
+}
+
+func TestLocalOnlyDefaultAllowsTwoColdRequests(t *testing.T) {
+	resetTestState()
+	raw, _ := json.Marshal(lifecycleRequest{SchemaVersion: 4, ConfigYAML: []byte("account_limits: {acct: 2, plus: 2}\nwarm_reserved_slots: 0\nwait_timeout: 1ms\nauthority: local\n")})
+	if err := configure(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, requestID := range []string{"cold-1", "cold-2"} {
+		req, _ := json.Marshal(testRequestInterceptRequest{RequestID: requestID, AuthID: "plus"})
+		_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: requestID}))
+		if _, err := interceptAfter(req); err != nil {
+			t.Fatalf("request %s rejected: %v", requestID, err)
+		}
+	}
+	third, _ := json.Marshal(testRequestInterceptRequest{RequestID: "cold-3", AuthID: "plus"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "cold-3"}))
+	out, err := interceptAfter(third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	_ = json.Unmarshal(out, &env)
+	var rejected pluginapi.RequestInterceptResponse
+	_ = json.Unmarshal(env.Result, &rejected)
+	if !rejected.Terminate {
+		t.Fatal("third cold request unexpectedly succeeded")
+	}
+	completion, _ := json.Marshal(pluginapi.RequestCompletion{RequestID: "cold-1", Outcome: pluginapi.RequestCompletionSucceeded})
+	if _, err := complete(completion); err != nil {
+		t.Fatal(err)
+	}
+	retry, _ := json.Marshal(testRequestInterceptRequest{RequestID: "cold-3", AuthID: "plus"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "cold-3"}))
+	if _, err := interceptAfter(retry); err != nil {
+		t.Fatalf("request after release rejected: %v", err)
+	}
+}
+
+type snapshotBarrierAuthority struct {
+	*localAuthority
+	mu         sync.Mutex
+	count      int
+	barrierKey string
+	ready      chan struct{}
+	readyOnce  sync.Once
+}
+
+func (a *snapshotBarrierAuthority) Snapshot(ctx context.Context, key string, limit, reserved int) (Usage, error) {
+	u, err := a.localAuthority.Snapshot(ctx, key, limit, reserved)
+	if key != a.barrierKey {
+		return u, err
+	}
+	a.mu.Lock()
+	a.count++
+	if a.count >= 2 {
+		a.readyOnce.Do(func() { close(a.ready) })
+	}
+	ready := a.ready
+	a.mu.Unlock()
+	select {
+	case <-ready:
+		return u, err
+	case <-ctx.Done():
+		return Usage{}, ctx.Err()
+	}
+}
+
+func TestConcurrentSchedulerPicksReserveAnotherAccountAfterRace(t *testing.T) {
+	resetTestState()
+	base := newLocalAuthority()
+	a := &snapshotBarrierAuthority{localAuthority: base, barrierKey: accountKey("cpa", "b"), ready: make(chan struct{})}
+	state.mu.Lock()
+	state.authority = a
+	state.cfg.AccountLimits = testAccountLimits(1)
+	state.cfg.WarmReservedSlots = 0
+	state.mu.Unlock()
+
+	payloads := [][]byte{
+		schedulerTestPayload(t, "race-1", pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}}),
+		schedulerTestPayload(t, "race-2", pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "a"}, {ID: "b"}}}),
+	}
+	type pickResult struct {
+		id  string
+		err error
+	}
+	results := make(chan pickResult, 2)
+	for i := 0; i < 2; i++ {
+		payload := payloads[i]
+		go func() {
+			out, err := schedulerPick(payload)
+			if err != nil {
+				results <- pickResult{err: err}
+				return
+			}
+			var env envelope
+			var picked pluginapi.SchedulerPickResponse
+			if err := json.Unmarshal(out, &env); err != nil {
+				results <- pickResult{err: err}
+				return
+			}
+			if err := json.Unmarshal(env.Result, &picked); err != nil {
+				results <- pickResult{err: err}
+				return
+			}
+			results <- pickResult{id: picked.AuthID}
+		}()
+	}
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil {
+		t.Fatalf("scheduler picks failed: %v; %v", first.err, second.err)
+	}
+	if first.id == second.id || (first.id != "a" && first.id != "b") || (second.id != "a" && second.id != "b") {
+		t.Fatalf("concurrent picks = %q, %q; want one reservation per account", first.id, second.id)
+	}
+	for _, id := range []string{"a", "b"} {
+		u, err := base.Snapshot(context.Background(), accountKey("cpa", id), 1, 0)
+		if err != nil || u.InFlight != 1 {
+			t.Fatalf("account %s usage = %#v, err=%v; want one reserved slot", id, u, err)
+		}
+	}
+	if err := releasePendingReservations(a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSchedulerReservationTransfersToRequestAndReleasesOnCompletion(t *testing.T) {
+	resetTestState()
+	a := state.authority
+	payload := schedulerTestPayload(t, "reserved-request", pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "acct"}}})
+	out, err := schedulerPick(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env envelope
+	var picked pluginapi.SchedulerPickResponse
+	_ = json.Unmarshal(out, &env)
+	_ = json.Unmarshal(env.Result, &picked)
+	if picked.AuthID != "acct" {
+		t.Fatalf("picked auth = %q", picked.AuthID)
+	}
+	state.mu.Lock()
+	reserved := state.pending["reserved-request"].lease
+	state.mu.Unlock()
+	request, _ := json.Marshal(testRequestInterceptRequest{RequestID: "reserved-request", Metadata: map[string]any{"selected_auth_id": "acct"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "reserved-request"}))
+	if _, err := interceptAfter(request); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	tracked := state.requests["reserved-request"].lease
+	pendingCount := pendingReservationCountLocked()
+	state.mu.Unlock()
+	if tracked.Token != reserved.Token || pendingCount != 0 {
+		t.Fatalf("reservation transfer = %q, pending=%d; want %q, 0", tracked.Token, pendingCount, reserved.Token)
+	}
+	usage, err := a.Snapshot(context.Background(), accountKey("cpa", "acct"), 2, 0)
+	if err != nil || usage.InFlight != 1 {
+		t.Fatalf("usage after transfer = %#v, err=%v", usage, err)
+	}
+	completion, _ := json.Marshal(pluginapi.RequestCompletion{RequestID: "reserved-request"})
+	if _, err := complete(completion); err != nil {
+		t.Fatal(err)
+	}
+	usage, err = a.Snapshot(context.Background(), accountKey("cpa", "acct"), 2, 0)
+	if err != nil || usage.InFlight != 0 {
+		t.Fatalf("usage after completion = %#v, err=%v", usage, err)
+	}
+}
+
+func TestSchedulerFallbackReservationKeepsColdClass(t *testing.T) {
+	resetTestState()
+	state.mu.Lock()
+	state.cfg.AccountLimits = testAccountLimits(2)
+	state.cfg.WarmReservedSlots = 1
+	state.mu.Unlock()
+	payload := schedulerTestPayload(t, "cold-fallback", pluginapi.SchedulerPickRequest{
+		Options:    pluginapi.SchedulerOptions{Metadata: map[string]any{"pinned_auth_id": "unavailable"}},
+		Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "acct"}},
+	})
+	if _, err := schedulerPick(payload); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	reserved := state.pending["cold-fallback"].lease
+	state.mu.Unlock()
+	if reserved.Class != classCold {
+		t.Fatalf("fallback reservation class = %v, want cold", reserved.Class)
+	}
+	request, _ := json.Marshal(testRequestInterceptRequest{RequestID: "cold-fallback", AuthID: "acct", Metadata: map[string]any{"pinned_auth_id": "unavailable", "selected_auth_id": "acct"}})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "cold-fallback"}))
+	if _, err := interceptAfter(request); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	tracked := state.requests["cold-fallback"].lease
+	state.mu.Unlock()
+	if tracked.Token != reserved.Token || tracked.Class != classCold {
+		t.Fatalf("post-auth lease = %#v, want cold reservation %#v", tracked, reserved)
+	}
+	usage, err := state.authority.Snapshot(context.Background(), accountKey("cpa", "acct"), 2, 1)
+	if err != nil || usage.InFlight != 1 || usage.WarmFlight != 0 {
+		t.Fatalf("fallback usage = %#v, err=%v", usage, err)
+	}
+}
+
+func TestQuiesceReleasesUnclaimedSchedulerReservations(t *testing.T) {
+	resetTestState()
+	a := state.authority
+	payload := schedulerTestPayload(t, "quiesce-reserved", pluginapi.SchedulerPickRequest{Candidates: []pluginapi.SchedulerAuthCandidate{{ID: "acct"}}})
+	if _, err := schedulerPick(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := quiesce(nil); err != nil {
+		t.Fatal(err)
+	}
+	state.mu.Lock()
+	remaining := pendingReservationCountLocked()
+	state.mu.Unlock()
+	usage, err := a.Snapshot(context.Background(), accountKey("cpa", "acct"), 2, 0)
+	if remaining != 0 || err != nil || usage.InFlight != 0 {
+		t.Fatalf("quiesce left reservation: pending=%d usage=%#v err=%v", remaining, usage, err)
 	}
 }
 
@@ -1615,6 +1655,7 @@ func TestConcurrentCallbacksSerializePerRequest(t *testing.T) {
 	state.authority = a
 	state.mu.Unlock()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "concurrent", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "concurrent"}))
 	var wg sync.WaitGroup
 	for i := 0; i < 32; i++ {
 		wg.Add(1)
@@ -1659,6 +1700,22 @@ func TestCompletionTombstonePreventsLateAcquire(t *testing.T) {
 	}
 }
 
+func TestCompletedRequestsAreReclaimedImmediately(t *testing.T) {
+	resetTestState()
+	t.Cleanup(resetTestState)
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "finished"}))
+	finishForTest(t, "finished")
+	state.mu.Lock()
+	count := len(state.requests)
+	state.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("completed records retained: %d", count)
+	}
+	if response := afterForTest(t, "finished", "acct"); !response.Terminate {
+		t.Fatal("late post-auth recreated a completed lifecycle")
+	}
+}
+
 func TestShutdownMarksRequestsTerminalAndRejectsAdmission(t *testing.T) {
 	resetTestState()
 	a := &countingAuthority{localAuthority: newLocalAuthority()}
@@ -1666,6 +1723,7 @@ func TestShutdownMarksRequestsTerminalAndRejectsAdmission(t *testing.T) {
 	state.authority = a
 	state.mu.Unlock()
 	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "shutdown", AuthID: "acct"})
+	_, _ = interceptBefore(mustJSON(pluginapi.RequestInterceptRequest{RequestID: "shutdown"}))
 	if _, err := interceptAfter(raw); err != nil {
 		t.Fatal(err)
 	}
@@ -1678,259 +1736,5 @@ func TestShutdownMarksRequestsTerminalAndRejectsAdmission(t *testing.T) {
 	a.mu.Unlock()
 	if acquires != 1 || releases != 1 {
 		t.Fatalf("shutdown acquire/release = %d/%d, want 1/1", acquires, releases)
-	}
-}
-
-func TestRedisLeaseLifecycleArgumentsAndIdempotentRelease(t *testing.T) {
-	f := &recordingRedis{}
-	a := newRedisAuthority(f, "cpa:test")
-	l, err := a.Acquire(context.Background(), "acct", 2, 1, classWarm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.acquireTTL <= 0 {
-		t.Fatalf("acquire ttl = %d", f.acquireTTL)
-	}
-	if err := a.Renew(context.Background(), l); err != nil {
-		t.Fatal(err)
-	}
-	if f.renewTTL <= 0 {
-		t.Fatalf("renew ttl = %d", f.renewTTL)
-	}
-	if err := a.Release(context.Background(), l); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Release(context.Background(), l); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestRedisFakeExpiryRenewalAndCrashRecovery(t *testing.T) {
-	f := newLeaseFakeRedis()
-	a := newRedisAuthority(f, "cpa:test")
-	one, err := a.Acquire(context.Background(), "acct", 1, 0, classWarm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = a.Acquire(context.Background(), "acct", 1, 0, classWarm); err == nil {
-		t.Fatal("second acquire exceeded fake hard cap")
-	}
-	f.expire(one.Token)
-	if _, err = a.Acquire(context.Background(), "acct", 1, 0, classWarm); !errors.Is(err, ErrAuthorityUnavailable) {
-		t.Fatalf("expired lease acquire error = %v, want authority unavailable", err)
-	}
-	if err = a.Release(context.Background(), one); err != nil {
-		t.Fatal(err)
-	}
-	// A live lease is extended by renewal and remains occupied.
-	live, err := a.Acquire(context.Background(), "other", 2, 0, classWarm)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.Renew(context.Background(), live); err != nil {
-		t.Fatal(err)
-	}
-	f.expire(live.Token)
-	if err = a.Renew(context.Background(), live); err == nil {
-		t.Fatal("renewal unexpectedly revived an expired lease")
-	}
-	if err = a.Release(context.Background(), live); err != nil {
-		t.Fatal(err)
-	}
-	if err = a.Release(context.Background(), live); err != nil {
-		t.Fatal(err)
-	}
-}
-
-type recordingRedis struct {
-	acquireTTL, renewTTL int64
-	released             int
-}
-
-type fencedRedis struct{}
-
-func (fencedRedis) Eval(_ context.Context, script string, _ []string, _ ...any) (any, error) {
-	if script == redisAcquireScript {
-		return int64(-1), nil
-	}
-	return []any{int64(0), int64(0), int64(0)}, nil
-}
-
-func TestRedisAcquireAfterExpiryFenceFailsClosedForAnotherInstance(t *testing.T) {
-	a := newRedisAuthority(fencedRedis{}, "cpa:test")
-	lease, err := a.Acquire(context.Background(), "acct", 1, 0, classWarm)
-	if lease.Token != "" {
-		t.Fatalf("fenced acquire returned lease %#v", lease)
-	}
-	if !errors.Is(err, ErrAuthorityUnavailable) {
-		t.Fatalf("fenced acquire error = %v, want authority unavailable", err)
-	}
-}
-
-func TestRedisAcquireFenceProducesTypedAuthorityUnavailable(t *testing.T) {
-	resetTestState()
-	state.mu.Lock()
-	state.authority = newRedisAuthority(fencedRedis{}, "cpa:test")
-	state.mu.Unlock()
-
-	raw, _ := json.Marshal(testRequestInterceptRequest{RequestID: "fenced", AuthID: "acct"})
-	out, err := interceptAfter(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var env envelope
-	if err := json.Unmarshal(out, &env); err != nil {
-		t.Fatal(err)
-	}
-	var resp pluginapi.RequestInterceptResponse
-	if err := json.Unmarshal(env.Result, &resp); err != nil {
-		t.Fatal(err)
-	}
-	if !resp.Terminate || resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("fenced response = %#v", resp)
-	}
-	var body map[string]map[string]any
-	if err := json.Unmarshal(resp.ResponseBody, &body); err != nil {
-		t.Fatal(err)
-	}
-	if got := body["error"]["type"]; got != "account_concurrency_authority_unavailable" {
-		t.Fatalf("fenced error type = %v", got)
-	}
-	if got := body["error"]["code"]; got != "account_concurrency_authority_unavailable" {
-		t.Fatalf("fenced error code = %v", got)
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if len(state.leases) != 0 {
-		t.Fatalf("fenced admission created leases: %#v", state.leases)
-	}
-	if got := state.requests["fenced"].lease; got.Token != "" {
-		t.Fatalf("fenced request retained lease %#v", got)
-	}
-	if !state.uncertain {
-		t.Fatal("fenced authority failure did not preserve fail-closed uncertainty")
-	}
-}
-
-func (f *recordingRedis) Eval(_ context.Context, script string, _ []string, args ...any) (any, error) {
-	switch script {
-	case redisAcquireScript:
-		f.acquireTTL, _ = toInt64(args[5])
-		return int64(1), nil
-	case redisRenewScript:
-		f.renewTTL, _ = toInt64(args[2])
-		return int64(1), nil
-	case redisReleaseScript:
-		f.released++
-		return int64(0), nil
-	default:
-		return []any{int64(0), int64(0)}, nil
-	}
-}
-func toInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int64:
-		return n, true
-	case int:
-		return int64(n), true
-	default:
-		return 0, false
-	}
-}
-
-type fakeRedisEntry struct {
-	class  int
-	expiry int64
-}
-type leaseFakeRedis struct {
-	mu      sync.Mutex
-	entries map[string]fakeRedisEntry
-	fenced  bool
-}
-
-func newLeaseFakeRedis() *leaseFakeRedis {
-	return &leaseFakeRedis{entries: make(map[string]fakeRedisEntry)}
-}
-func (f *leaseFakeRedis) expire(token string) {
-	f.mu.Lock()
-	if e, ok := f.entries[token]; ok {
-		e.expiry = 0
-		f.entries[token] = e
-	}
-	f.mu.Unlock()
-}
-func (f *leaseFakeRedis) clean(now int64) {
-	for token, e := range f.entries {
-		if e.expiry <= now {
-			f.fenced = true
-			_ = token
-		}
-	}
-}
-func (f *leaseFakeRedis) Eval(_ context.Context, script string, keys []string, args ...any) (any, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	now := time.Now().UnixMilli()
-	if len(args) > 4 {
-		if n, ok := toInt64(args[4]); ok {
-			now = n
-		}
-	}
-	f.clean(now)
-	switch script {
-	case redisAcquireScript:
-		if f.fenced {
-			return int64(-1), nil
-		}
-		limit, _ := toInt64(args[0])
-		reserved, _ := toInt64(args[1])
-		class, _ := toInt64(args[2])
-		token, _ := args[3].(string)
-		ttl, _ := toInt64(args[5])
-		allowed := limit
-		if class == 0 && limit-reserved > 0 {
-			allowed = limit - reserved
-		}
-		if int64(len(f.entries)) >= allowed {
-			return int64(0), nil
-		}
-		f.entries[token] = fakeRedisEntry{class: int(class), expiry: now + ttl}
-		return int64(1), nil
-	case redisRenewScript:
-		token, _ := args[0].(string)
-		now, _ := toInt64(args[1])
-		ttl, _ := toInt64(args[2])
-		e, ok := f.entries[token]
-		if !ok || e.expiry <= now {
-			return int64(0), nil
-		}
-		e.expiry = now + ttl
-		f.entries[token] = e
-		return int64(1), nil
-	case redisReleaseScript:
-		token, _ := args[0].(string)
-		if _, ok := f.entries[token]; !ok {
-			return int64(0), nil
-		}
-		delete(f.entries, token)
-		if len(f.entries) == 0 {
-			f.fenced = false
-		}
-		return int64(1), nil
-	case redisSnapshotScript:
-		warm := 0
-		for _, e := range f.entries {
-			if e.class == 1 {
-				warm++
-			}
-		}
-		fenced := int64(0)
-		if f.fenced {
-			fenced = 1
-		}
-		return []any{int64(len(f.entries)), int64(warm), fenced}, nil
-	default:
-		_ = keys
-		return nil, errors.New("unknown script")
 	}
 }

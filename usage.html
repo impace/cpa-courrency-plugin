@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>账号并发用量</title>
+<style>
+/* CPA_MANAGEMENT_STYLES */
+</style>
+</head>
+<body>
+<main class="page-shell">
+<header class="page-header"><h1>账号并发用量</h1></header>
+<nav class="page-nav" aria-label="功能导航">
+<div class="nav-tabs"><a class="nav-link" href="ui" aria-current="page">并发用量</a><a class="nav-link" href="account-limits">账号并发配置</a></div>
+<div class="nav-actions"><span id="updated" class="hint" aria-live="polite"></span><button id="refresh" class="refresh-button" type="button" aria-label="刷新并发用量"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11A8 8 0 0 0 6 6L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></svg><span>刷新</span></button></div>
+</nav>
+<section class="summary" aria-labelledby="summary-title">
+<h2 id="summary-title" class="sr-only">已配置账号汇总</h2>
+<dl class="metrics">
+<div class="metric"><dt>总并发<span class="hint">本地在途 / 已配置上限</span></dt><dd id="summary-total">--</dd></div>
+<div class="metric"><dt>热请求预留<span class="hint">占用 / 预留</span></dt><dd id="summary-warm">--</dd></div>
+</dl>
+</section>
+<section class="panel table-panel" aria-labelledby="accounts-title">
+<div class="section-heading"><div><h2 id="accounts-title">账号明细</h2><p class="section-description">显示已生效配置中的全部账号（含 AI 提供商密钥），每 5 秒刷新本地占用。上限合计不代表当前可用容量。</p></div></div>
+<div class="usage-state"><div id="state" class="status" role="status" aria-live="polite">正在加载实时用量……</div><a id="auth-link" href="account-limits#management-auth" hidden>设置认证</a></div>
+<p id="provider-note" class="hint usage-provider-note" role="status" aria-live="polite"></p>
+<div class="table-scroll"><table class="numeric-table"><thead><tr><th scope="col">账号</th><th scope="col">总并发<span class="column-detail">在途 / 上限</span></th><th scope="col">热请求预留<span class="column-detail">占用 / 预留</span></th></tr></thead><tbody id="accounts"></tbody></table></div>
+</section>
+<details class="panel diagnostics-panel" id="diagnostics-panel">
+<summary>临时调度诊断</summary>
+<div class="diagnostics-content">
+<p class="hint">默认关闭，开启后最多记录 5 分钟、保留最近 256 条。账号和请求使用本轮匿名编号，不记录密钥、提示词或请求正文；仅保存在当前 CPA 进程内存，重启即丢失。保留宿主优先级，同组混合账号按轮询选择并遵守各账号上限。</p>
+<label>要排查的已限流账号<select id="diagnostics-focus" aria-describedby="diagnostics-status"></select></label>
+<div class="diagnostics-actions"><button id="diagnostics-start" type="button">开始诊断（5分钟）</button><button id="diagnostics-stop" type="button" disabled>停止诊断</button><button id="diagnostics-export" type="button" disabled>导出诊断</button><button id="diagnostics-clear" type="button" disabled>清空记录</button><button id="diagnostics-refresh" type="button">刷新状态</button></div>
+<p id="diagnostics-status" class="status" role="status" aria-live="polite">展开后读取诊断状态。开始前请选择目标账号，结束后导出 JSON。</p>
+<p class="hint">候选池由 CPA 提供；目标不在池中时，本插件不知道是优先级、模型匹配还是冷却导致。未限流账号的实际占用未知；混合池不再将其按零占用优先排序。</p>
+</div>
+</details>
+</main>
+<script>(function(){
+/* CPA_MANAGEMENT_AUTH */
+/* CPA_MANAGEMENT_PROVIDERS */
+/* CPA_MANAGEMENT_DIAGNOSTICS */
+const resource=globalThis.location?.pathname.match(/^(.*?)\/v0\/resource\/plugins\/[^/]+\//);
+const api=(resource?resource[1]:'')+'/v0/management/plugins/cpa-account-concurrency-impace/usage';
+const managementBase=(resource?resource[1]:'')+'/v0/management',providersAPI=(resource?resource[1]:'')+'/v8/management/config';
+const diagnostics=CPADiagnostics({api:managementBase+'/plugins/cpa-account-concurrency-impace/scheduler-diagnostics',readKey:()=>CPAAuth.read()});
+const state=document.getElementById('state'),accounts=document.getElementById('accounts'),updated=document.getElementById('updated'),summaryTotal=document.getElementById('summary-total'),summaryWarm=document.getElementById('summary-warm'),authLink=document.getElementById('auth-link');
+const providerNote=document.getElementById('provider-note');
+let timer=null, pending=null, generation=0, providerLabels=new Map(), labelsSignature=null, labelsUpdated=0;
+function clearUsage(){accounts.innerHTML='';summaryTotal.textContent='--';summaryWarm.textContent='--';updated.textContent='';providerNote.textContent=''}
+function render(d){
+  diagnostics.accounts(d.accounts,providerLabels);
+  const summary=d.summary||{}, total=summary.total||{}, warm=summary.warm_reserved||{};
+  const countsAvailable=d.authority_state==='available'&&!d.stale;
+  summaryTotal.textContent=countsAvailable?(total.in_flight??0)+' / '+(total.limit??0):'--';summaryWarm.textContent=countsAvailable?(warm.in_flight??0)+' / '+(warm.reserved??0):'--';
+  accounts.replaceChildren();
+  const notes={disabled:'已停用；仍显示本地占用',unavailable:'宿主标记暂不可用；仍显示本地占用',unknown:'可用状态未核实',unmatched:'宿主未列出；保留本地计数'};
+  for(const a of d.accounts||[]){
+    const row=document.createElement('tr'),name=document.createElement('td');name.textContent=providerLabels.get(a.auth_id)||a.label||'账号';
+    if(Object.prototype.hasOwnProperty.call(notes,a.availability)){const note=document.createElement('span');note.className='account-note';note.textContent=notes[a.availability];name.append(note)}
+    row.append(name);
+    for(const text of countsAvailable?[a.in_flight+' / '+a.limit,a.warm_flight+' / '+a.reserved]:['--','--']){const cell=document.createElement('td');cell.textContent=text;row.append(cell)}accounts.append(row);
+  }
+  let msg='计数服务：'+(d.authority_state==='available'?'可用':d.authority_state==='unavailable'?'不可用':'未知');if(d.stale)msg+='；数据可能已过期';if(d.error)msg+='；'+d.error;
+  if(d.metadata_warning)msg+='；'+d.metadata_warning;
+  if(!(d.accounts||[]).length&&!d.stale)msg+='；暂无已配置账号，未配置账号不限制';
+  state.textContent=msg;updated.textContent=d.last_refresh?'上次刷新 '+new Date(d.last_refresh).toLocaleTimeString():'';
+}
+async function refreshProviderLabels(data,key,controller,version){
+  const indexed=(data.accounts||[]).filter(a=>a.auth_id&&a.auth_index).map(a=>({id:a.auth_id,auth_index:a.auth_index}));
+  const signature=JSON.stringify(indexed.map(a=>[a.id,a.auth_index]).sort());
+  if(signature===labelsSignature&&Date.now()-labelsUpdated<60000)return;
+  providerLabels=new Map();providerNote.textContent='';
+  try{
+    if(indexed.length){
+      const request=async path=>{
+        const response=await fetch(path,{method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{'X-Management-Key':key}});
+        if(!response.ok){const error=new Error('提供商名称读取失败');error.status=response.status;throw error}
+        return response.json();
+      };
+      const result=await CPAProviders.read(request,providersAPI,managementBase,indexed);
+      if(version!==generation)return;
+      for(const connection of result.connections)for(const account of connection.accounts){
+        const name=connection.label+' · '+account.label;
+        providerLabels.set(account.id,providerLabels.has(account.id)?providerLabels.get(account.id)+'、'+name:name);
+      }
+    }
+  }catch(_){if(version===generation)providerNote.textContent='提供商连接名称暂不可用，已保留运行时账号标识和本地用量。'}
+  if(version===generation){labelsSignature=signature;labelsUpdated=Date.now()}
+}
+function stop(){generation++;clearTimeout(timer);timer=null;if(pending)pending.abort();pending=null;providerLabels.clear();labelsSignature=null}
+async function load(){
+  if(pending)return;
+  clearTimeout(timer);timer=null;
+  const key=CPAAuth.read();
+  if(!key){state.textContent='请先到“账号并发配置”页面设置管理认证。';authLink.hidden=false;clearUsage();return}
+  authLink.hidden=true;
+  const version=generation, controller=new AbortController();pending=controller;
+  const timeout=setTimeout(()=>controller.abort(),10000);let retry=true;
+  state.textContent='正在加载实时用量……';
+  try{
+    const r=await fetch(api,{method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{'X-Management-Key':key}});
+    if(version!==generation)return;
+    if(r.status===401||r.status===403){retry=false;authLink.hidden=false;throw new Error('管理认证失败，已暂停自动刷新，请检查管理密钥。')}
+    if(!r.ok)throw new Error('无法加载实时用量，请稍后重试。');
+    const data=await r.json();if(version!==generation)return;render(data);
+    await refreshProviderLabels(data,key,controller,version);if(version!==generation)return;render(data);
+  }catch(error){if(version===generation){clearUsage();state.textContent=controller.signal.aborted?'请求超时，请稍后重试。':error.message||'无法加载实时用量。'}}
+  finally{clearTimeout(timeout);if(version===generation){pending=null;if(retry&&CPAAuth.read())timer=setTimeout(load,5000)}}
+}
+// Leaving for authentication settings stops polling and invalidates late replies.
+// A history restoration reloads storage so a cleared/replaced key is not reused.
+globalThis.addEventListener('pagehide',()=>{stop();clearUsage()});
+globalThis.addEventListener('pageshow',event=>{if(event.persisted)globalThis.location.reload()});
+document.getElementById('refresh').onclick=()=>{if(!pending){labelsSignature=null;load()}};load();
+})()</script>
+</body>
+</html>

@@ -18,7 +18,7 @@ fi
 mkdir -p "$artifact_dir"
 staging_dir="$(cd "$staging_dir" && pwd)"
 artifact_dir="$(cd "$artifact_dir" && pwd)"
-rm -f "$artifact_dir"/cpa-account-concurrency_*.zip "$artifact_dir/checksums.txt"
+rm -f "$artifact_dir"/cpa-account-concurrency-impace_*.zip "$artifact_dir/checksums.txt"
 
 package_dir="$(mktemp -d)"
 trap 'rm -rf "$package_dir"' EXIT
@@ -27,9 +27,9 @@ package_target() {
   local goos="$1"
   local goarch="$2"
   local ext="$3"
-  local library="cpa-account-concurrency.${ext}"
-  local source="${staging_dir}/cpa-account-concurrency-${goos}-${goarch}/${library}"
-  local archive="${artifact_dir}/cpa-account-concurrency_${version}_${goos}_${goarch}.zip"
+  local library="cpa-account-concurrency-impace.${ext}"
+  local source="${staging_dir}/cpa-account-concurrency-impace-${goos}-${goarch}/${library}"
+  local archive="${artifact_dir}/cpa-account-concurrency-impace_${version}_${goos}_${goarch}.zip"
 
   if [[ ! -s "$source" ]]; then
     echo "missing platform library: $source" >&2
@@ -55,7 +55,7 @@ package_target darwin amd64 dylib
 package_target darwin arm64 dylib
 package_target windows amd64 dll
 
-zip_count="$(find "$artifact_dir" -maxdepth 1 -type f -name 'cpa-account-concurrency_*.zip' | wc -l | tr -d ' ')"
+zip_count="$(find "$artifact_dir" -maxdepth 1 -type f -name 'cpa-account-concurrency-impace_*.zip' | wc -l | tr -d ' ')"
 if [[ "$zip_count" != "5" ]]; then
   echo "expected 5 release ZIPs, found $zip_count" >&2
   exit 1
@@ -63,7 +63,7 @@ fi
 
 (
   cd "$artifact_dir"
-  sha256sum cpa-account-concurrency_*.zip > checksums.txt
+  sha256sum cpa-account-concurrency-impace_*.zip > checksums.txt
   sha256sum --check checksums.txt
 )
 

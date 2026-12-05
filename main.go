@@ -29,12 +29,12 @@ static void free_host_buffer(void* ptr, size_t len) {
 import "C"
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,12 +46,18 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const pluginID = "cpa-account-concurrency"
+const pluginID = "cpa-account-concurrency-impace"
 
-// authorityCallTimeout bounds release/renew/snapshot calls that are not
+// authorityCallTimeout bounds release/snapshot calls that are not
 // already covered by the request admission wait timeout.  A lost authority
 // must never leave a callback blocked forever.
 const authorityCallTimeout = 2 * time.Second
+const schedulerReservationTTL = 5 * time.Second
+const requestStateTTL = 10 * time.Minute
+const maintenanceInterval = 250 * time.Millisecond
+const requestPruneBatch = 1024
+const maxRequestStates = 65536
+const reservationRequestHeader = "X-Cpa-Concurrency-Request-Id"
 
 type envelope struct {
 	OK     bool            `json:"ok"`
@@ -108,6 +114,7 @@ type concurrencySnapshot struct {
 	LastRefresh       time.Time          `json:"last_refresh"`
 	Stale             bool               `json:"stale"`
 	Error             string             `json:"error,omitempty"`
+	MetadataWarning   string             `json:"metadata_warning,omitempty"`
 	Accounts          []AccountUsage     `json:"accounts,omitempty"`
 	Summary           concurrencySummary `json:"summary,omitempty"`
 }
@@ -129,8 +136,10 @@ type warmUsageMetric struct {
 }
 
 const (
-	managementUsagePath = "/plugins/cpa-account-concurrency/usage"
+	managementUsagePath = "/plugins/" + pluginID + "/usage"
+	runtimeConfigPath   = "/plugins/" + pluginID + "/runtime-config"
 	managementUIPath    = "/ui"
+	accountLimitsUIPath = "/account-limits"
 )
 
 type managementHandler struct{}
@@ -162,7 +171,11 @@ var (
 // response bytes before returning. The caller runs it in a worker so a host
 // callback that never returns cannot hold a management request open forever.
 func invokeHostAuthList() hostAuthListCallResult {
-	method := C.CString(pluginabi.MethodHostAuthList)
+	return invokeHostAuthMetadata(pluginabi.MethodHostAuthList)
+}
+
+func invokeHostAuthMetadata(methodName string) hostAuthListCallResult {
+	method := C.CString(methodName)
 	defer C.free(unsafe.Pointer(method))
 	payload := []byte(`{}`)
 	payloadPtr := C.CBytes(payload)
@@ -179,10 +192,9 @@ func invokeHostAuthList() hostAuthListCallResult {
 	return hostAuthListCallResult{raw: C.GoBytes(response.ptr, C.int(response.len)), code: int(callCode)}
 }
 
-// hostAuthMetadata uses CPA's stock host.auth.list callback. The callback only
-// exposes redacted auth metadata (ID/name/email); credential JSON is never
-// requested, retained, or included in management responses.
-func hostAuthMetadata() (map[string]pluginapi.HostAuthFileEntry, error) {
+// callHostAuthMetadata shares the bounded worker and lifecycle fence between
+// read-only metadata callbacks. Neither callback reads credential JSON.
+func callHostAuthMetadata(invoker func() hostAuthListCallResult) (json.RawMessage, error) {
 	hostAuthCallState.mu.Lock()
 	if hostAuthCallState.inFlight || hostAuthCallState.retiring {
 		hostAuthCallState.mu.Unlock()
@@ -208,7 +220,6 @@ func hostAuthMetadata() (map[string]pluginapi.HostAuthFileEntry, error) {
 			done <- hostAuthListCallResult{code: -1}
 			return
 		}
-		invoker := hostAuthInvoker
 		hostAuthCallState.mu.Unlock()
 
 		result := invoker()
@@ -244,24 +255,25 @@ func hostAuthMetadata() (map[string]pluginapi.HostAuthFileEntry, error) {
 		}
 		return nil, errors.New("host auth list failed")
 	}
-	var listed hostAuthListResponse
-	if err := json.Unmarshal(env.Result, &listed); err != nil {
-		return nil, fmt.Errorf("decode host auth metadata: %w", err)
+	return env.Result, nil
+}
+
+// hostAuthMetadata uses CPA's redacted auth-file listing, retaining its existing
+// availability checks. Configured API-key accounts use a separate runtime index.
+func hostAuthMetadata() (map[string]pluginapi.HostAuthFileEntry, error) {
+	entries, err := hostAuthFiles()
+	if err != nil {
+		return nil, err
 	}
-	if len(listed.Files) == 0 {
+	if len(entries) == 0 {
 		return nil, errors.New("host auth list returned no entries")
 	}
-	byKey := make(map[string]pluginapi.HostAuthFileEntry, len(listed.Files))
-	for _, entry := range listed.Files {
+	byKey := make(map[string]pluginapi.HostAuthFileEntry, len(entries))
+	for _, entry := range entries {
 		if authEntryUnavailable(entry) {
 			continue
 		}
-		id := canonicalAuthID(entry.ID)
-		if id == "" {
-			// CPA's stock disk fallback has no runtime ID; its Name is the
-			// auth JSON filename and is the stable identity in that mode.
-			id = canonicalAuthID(entry.Name)
-		}
+		id := hostAuthEntryID(entry)
 		if id == "" {
 			return nil, errors.New("host auth list returned malformed entry")
 		}
@@ -270,9 +282,34 @@ func hostAuthMetadata() (map[string]pluginapi.HostAuthFileEntry, error) {
 	return byKey, nil
 }
 
+// hostAuthFiles retains explicit unavailable statuses for the usage page. The
+// runtime policy, rather than the host's file index, determines its row set.
+func hostAuthFiles() ([]pluginapi.HostAuthFileEntry, error) {
+	raw, err := callHostAuthMetadata(hostAuthInvoker)
+	if err != nil {
+		return nil, err
+	}
+	var listed hostAuthListResponse
+	if err := json.Unmarshal(raw, &listed); err != nil {
+		return nil, fmt.Errorf("decode host auth metadata: %w", err)
+	}
+	if listed.Files == nil {
+		return nil, errors.New("host auth list unavailable")
+	}
+	return listed.Files, nil
+}
+
+func hostAuthEntryID(entry pluginapi.HostAuthFileEntry) string {
+	if id := canonicalAuthID(entry.ID); id != "" {
+		return id
+	}
+	// CPA's stock disk fallback has no runtime ID; Name is the auth filename.
+	return canonicalAuthID(entry.Name)
+}
+
 // authEntryUnavailable is intentionally based only on explicit host status
 // metadata. Names, IDs, labels, paths, and credential contents are never
-// consulted when deciding whether an account can be displayed.
+// consulted when marking an account unavailable.
 func authEntryUnavailable(entry pluginapi.HostAuthFileEntry) bool {
 	if entry.Disabled || entry.Unavailable {
 		return true
@@ -344,17 +381,41 @@ func accountLabel(key string, metadata map[string]pluginapi.HostAuthFileEntry) s
 
 func managementRegistrationResponse() managementRegistrationPayload {
 	return managementRegistrationPayload{
-		Routes:    []pluginapi.ManagementRoute{{Method: http.MethodGet, Path: managementUsagePath}},
-		Resources: []pluginapi.ResourceRoute{{Path: managementUIPath, Menu: "CPA concurrency", Description: "Live CPA account concurrency"}},
+		Routes: []pluginapi.ManagementRoute{{Method: http.MethodGet, Path: managementUsagePath}, {Method: http.MethodGet, Path: runtimeConfigPath}, {Method: http.MethodGet, Path: runtimeAccountsPath},
+			{Method: http.MethodGet, Path: diagnosticsPath}, {Method: http.MethodPost, Path: diagnosticsPath}, {Method: http.MethodGet, Path: diagnosticsExportPath}},
+		Resources: []pluginapi.ResourceRoute{
+			{Path: managementUIPath, Menu: "账号并发控制", Description: "查看并发用量并管理账号上限"},
+			{Path: accountLimitsUIPath, Description: "选择认证文件或 AI 提供商账号并设置独立并发上限"},
+		},
 	}
 }
 
 func (managementHandler) HandleManagement(ctx context.Context, req pluginapi.ManagementRequest) (pluginapi.ManagementResponse, error) {
+	// CPA sends the full management path; direct callers may use the registered path.
+	req.Path = strings.TrimPrefix(req.Path, "/v0/management")
+	req.Path = strings.TrimPrefix(req.Path, "/v8/management")
+	if req.Path == diagnosticsPath || req.Path == diagnosticsExportPath {
+		return diagnosticsManagement(req)
+	}
+	if req.Method == http.MethodGet && (req.Path == accountLimitsUIPath || strings.HasSuffix(req.Path, accountLimitsUIPath)) {
+		return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": []string{"text/html; charset=utf-8"}, "Cache-Control": []string{"no-store"}}, Body: []byte(accountLimitsHTML)}, nil
+	}
 	if req.Path == managementUIPath || strings.HasSuffix(req.Path, managementUIPath) {
 		return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": []string{"text/html; charset=utf-8"}, "Cache-Control": []string{"no-store"}}, Body: []byte(managementHTMLAuthenticated)}, nil
 	}
 	if req.Method != http.MethodGet {
 		return pluginapi.ManagementResponse{StatusCode: http.StatusMethodNotAllowed, Headers: http.Header{"Allow": []string{http.MethodGet}, "Content-Type": []string{"application/json"}}, Body: []byte(`{"error":"method_not_allowed"}`)}, nil
+	}
+	if req.Path == runtimeAccountsPath {
+		return runtimeAccountsManagementResponse()
+	}
+	if req.Path == runtimeConfigPath {
+		state.mu.Lock()
+		cfg := state.cfg
+		ready := !state.stopping && !state.uncertain && state.authority != nil
+		state.mu.Unlock()
+		body, err := json.Marshal(map[string]any{"plugin_id": pluginID, "ready": ready, "enabled": cfg.Enabled, "account_limits": cfg.AccountLimits, "warm_reserved_slots": cfg.WarmReservedSlots, "authority": cfg.Authority})
+		return pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"no-store"}}, Body: body}, err
 	}
 	snapshot := readConcurrencySnapshot(ctx)
 	body, err := json.Marshal(snapshot)
@@ -378,9 +439,6 @@ func readConcurrencySnapshot(ctx context.Context) concurrencySnapshot {
 		s.Error = "concurrency authority unavailable"
 		return s
 	}
-	if _, ok := authority.(*redisAuthority); ok {
-		s.AuthorityState = "connected"
-	}
 	if local, ok := authority.(*localAuthority); ok {
 		u, accounts, err := local.AggregateSnapshot(ctx, cfg.MaxConcurrency, cfg.WarmReservedSlots)
 		if err != nil {
@@ -389,25 +447,17 @@ func readConcurrencySnapshot(ctx context.Context) concurrencySnapshot {
 		}
 		s.InFlight, s.WarmInFlight, s.AccountsInUse = u.InFlight, u.WarmFlight, accounts
 	}
-	// The stock host listing is the sole available-account index for every
-	// authority. It must succeed before any account can be rendered as
-	// available; authority usage is then read independently for each listed key.
-	metadata, metadataErr := hostAuthMetadata()
-	if metadataErr != nil {
+	accounts, usage, metadataWarning, usageErr := configuredAccountSnapshots(ctx, authority, cfg)
+	if usageErr != nil {
 		s.Stale = true
-		s.Error = "account list unavailable"
+		s.Error = "concurrency authority unavailable"
+		s.AuthorityState = "unavailable"
+		s.CapacityState = "unavailable"
 	} else {
-		accounts, usage, usageErr := availableAccountSnapshots(ctx, authority, metadata, cfg.MaxConcurrency, cfg.WarmReservedSlots)
-		if usageErr != nil {
-			s.Stale = true
-			s.Error = "concurrency authority unavailable"
-			s.AuthorityState = "unavailable"
-			s.CapacityState = "unavailable"
-		} else {
-			s.Accounts = accounts
-			s.InFlight, s.WarmInFlight, s.AccountsInUse = usage.InFlight, usage.WarmFlight, countActiveAccounts(accounts)
-			s.Summary = summaryFromAccounts(accounts)
-		}
+		s.Accounts = accounts
+		s.InFlight, s.WarmInFlight, s.AccountsInUse = usage.InFlight, usage.WarmFlight, countActiveAccounts(accounts)
+		s.Summary = summaryFromAccounts(accounts)
+		s.MetadataWarning = metadataWarning
 	}
 	if !s.Stale {
 		s.GeneralInFlight = maxInt(0, s.InFlight-s.WarmInFlight)
@@ -420,7 +470,7 @@ func readConcurrencySnapshot(ctx context.Context) concurrencySnapshot {
 }
 
 func summaryFromAccounts(accounts []AccountUsage) concurrencySummary {
-	summary := concurrencySummary{Label: "All available accounts"}
+	summary := concurrencySummary{Label: "All configured accounts"}
 	for _, account := range accounts {
 		summary.Total.InFlight += account.InFlight
 		summary.Total.Limit += account.Limit
@@ -428,31 +478,6 @@ func summaryFromAccounts(accounts []AccountUsage) concurrencySummary {
 		summary.WarmReserved.Reserved += account.Reserved
 	}
 	return summary
-}
-
-// availableAccountSnapshots reads usage only for accounts successfully returned
-// by the host listing. A failed authority read is not converted to zero usage.
-func availableAccountSnapshots(ctx context.Context, authority Authority, metadata map[string]pluginapi.HostAuthFileEntry, limit, reserved int) ([]AccountUsage, Usage, error) {
-	ctx, cancel := ensureAuthorityContext(ctx)
-	defer cancel()
-	keys := make([]string, 0, len(metadata))
-	for key := range metadata {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	accounts := make([]AccountUsage, 0, len(keys))
-	var total Usage
-	total.Limit, total.Reserved = limit, reserved
-	for _, key := range keys {
-		u, err := authority.Snapshot(ctx, key, limit, reserved)
-		if err != nil {
-			return nil, Usage{}, err
-		}
-		accounts = append(accounts, AccountUsage{Key: key, Label: accountLabel(key, metadata), Limit: limit, Reserved: reserved, InFlight: u.InFlight, WarmFlight: u.WarmFlight})
-		total.InFlight += u.InFlight
-		total.WarmFlight += u.WarmFlight
-	}
-	return accounts, total, nil
 }
 
 func countActiveAccounts(accounts []AccountUsage) int {
@@ -464,28 +489,6 @@ func countActiveAccounts(accounts []AccountUsage) int {
 	}
 	return count
 }
-
-// managementHTMLAuthenticated is a static resource. The browser stores the
-// CPA Management key for this origin and sends it only as an authentication
-// header on the live usage request. The key is never put in a URL or rendered
-// into metrics/errors.
-const managementHTMLAuthenticated = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CPA concurrency</title>
-<style>body{font:16px system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;color:#17202a}h1{font-size:1.5rem}.settings{border:1px solid #b8c2cc;border-radius:6px;padding:1rem;margin:1rem 0}.settings form{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end}.settings label{display:flex;flex-direction:column;gap:.25rem;flex:1 1 280px}.settings input{font:inherit;padding:.45rem}.settings p{margin:.75rem 0 0;color:#4b5563;font-size:.9rem}#state{margin:1rem 0;padding:.75rem;border-left:4px solid #4b5563;background:#f3f4f6}.summary{border:1px solid #b8c2cc;border-radius:6px;padding:.75rem 1rem;margin:1rem 0}.summary h2{font-size:1rem;margin:0 0 .5rem}.summary dl{display:flex;gap:2rem;margin:0;flex-wrap:wrap}.summary dt{font-size:.85rem;color:#4b5563}.summary dd{margin:.15rem 0 0;font-variant-numeric:tabular-nums}button{padding:.5rem .75rem;font:inherit}table{width:100%;border-collapse:collapse;margin-top:1.25rem}th,td{text-align:left;border-bottom:1px solid #d1d5db;padding:.5rem;font-variant-numeric:tabular-nums}th:nth-child(n+2),td:nth-child(n+2){text-align:right}</style></head>
-<body><h1>CPA account concurrency</h1>
-<section class="settings" aria-labelledby="settings-title"><h2 id="settings-title">Settings</h2><form id="settings-form"><label for="management-key">CPA Management key<input id="management-key" name="management-key" type="password" autocomplete="off" spellcheck="false"></label><button id="save-key" type="submit">Save key</button><button id="clear-key" type="button">Clear saved key</button></form><p id="key-status" role="status" aria-live="polite"></p></section>
-<p><button id="refresh" type="button">Refresh now</button> <span id="updated" aria-live="polite"></span></p><div id="state" role="status" aria-live="polite">Loading live usage...</div><section class="summary" aria-labelledby="summary-title"><h2 id="summary-title">All available accounts</h2><dl><div><dt>Total (in-flight / limit)</dt><dd id="summary-total">--</dd></div><div><dt>Warm reserved (in-flight / reserved)</dt><dd id="summary-warm">--</dd></div></dl></section><table><caption>Available CPA accounts</caption><thead><tr><th scope="col">Account</th><th scope="col">Total (in-flight / limit)</th><th scope="col">Warm reserved (in-flight / reserved)</th></tr></thead><tbody id="accounts"></tbody></table>
-<script>(function(){
-const api='/v0/management/plugins/cpa-account-concurrency/usage',storageKey='cpa-account-concurrency.management-key';
-const state=document.getElementById('state'),accounts=document.getElementById('accounts'),updated=document.getElementById('updated'),summaryTotal=document.getElementById('summary-total'),summaryWarm=document.getElementById('summary-warm'),keyInput=document.getElementById('management-key'),keyStatus=document.getElementById('key-status');
-const esc=v=>String(v??'').replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
-function readKey(){try{return localStorage.getItem(storageKey)||''}catch(_){return ''}}
-function writeKey(value){try{localStorage.setItem(storageKey,value);return true}catch(_){return false}}
-function removeKey(){try{localStorage.removeItem(storageKey);return true}catch(_){return false}}
-function clearUsage(){accounts.innerHTML='';summaryTotal.textContent='--';summaryWarm.textContent='--';updated.textContent=''}
-function render(d){const summary=d.summary||{};const total=summary.total||{};const warm=summary.warm_reserved||{};summaryTotal.textContent=(total.in_flight??0)+' / '+(total.limit??0);summaryWarm.textContent=(warm.in_flight??0)+' / '+(warm.reserved??0);accounts.innerHTML=(d.accounts||[]).map(a=>'<tr><td>'+esc(a.label||'Account')+'</td><td>'+a.in_flight+' / '+a.limit+'</td><td>'+a.warm_flight+' / '+a.reserved+'</td></tr>').join('');let msg='Authority: '+(d.authority_state||'unknown');if(d.stale)msg+='; stale';if(d.error)msg+='; '+d.error;state.textContent=msg;updated.textContent=d.last_refresh?'Last refresh '+new Date(d.last_refresh).toLocaleTimeString():''}
-async function load(){const authKey=readKey();if(!authKey){state.textContent='Management key required. Save a key in Settings to load live usage.';clearUsage();return}state.textContent='Loading live usage...';try{const r=await fetch(api,{method:'GET',credentials:'same-origin',cache:'no-store',headers:{'X-Management-Key':authKey}});if(!r.ok){if(r.status===401||r.status===403){state.textContent='Management authentication required.'}else{state.textContent='Unable to load live usage.'}clearUsage();return}render(await r.json())}catch(_){state.textContent='Unable to load live usage.';clearUsage()}}
-keyInput.value=readKey();document.getElementById('settings-form').addEventListener('submit',function(event){event.preventDefault();const value=keyInput.value.trim();if(!value){keyStatus.textContent='Enter a Management key.';return}if(!writeKey(value)){keyStatus.textContent='Unable to save the Management key in this browser.';return}keyInput.value=value;keyStatus.textContent='Management key saved for this browser.';load()});document.getElementById('clear-key').addEventListener('click',function(){if(!removeKey()){keyStatus.textContent='Unable to clear the saved Management key.';return}keyInput.value='';keyStatus.textContent='Saved Management key cleared.';load()});document.getElementById('refresh').onclick=load;load();setInterval(load,5000)})()</script></body></html>`
 
 type managementRPCRequest struct {
 	pluginapi.ManagementRequest
@@ -505,37 +508,47 @@ func handleManagement(raw []byte) ([]byte, error) {
 
 type pluginConfig struct {
 	Enabled           bool          `yaml:"enabled"`
-	MaxConcurrency    int           `yaml:"max_concurrency"`
+	MaxConcurrency    int           `yaml:"max_concurrency"` // 仅兼容读取旧配置，不再作为兜底上限。
+	AccountLimits     accountLimits `yaml:"account_limits"`
 	WarmReservedSlots int           `yaml:"warm_reserved_slots"`
 	WaitTimeout       time.Duration `yaml:"wait_timeout"`
 	Authority         string        `yaml:"authority"`
-	RedisPrefix       string        `yaml:"redis_prefix"`
-	RedisAddr         string        `yaml:"redis_addr"`
-	RedisPassword     string        `yaml:"redis_password"`
-	RedisDB           int           `yaml:"redis_db"`
+}
+
+type pendingReservation struct {
+	authID    string
+	lease     Lease
+	expiresAt time.Time
 }
 
 type pluginState struct {
-	mu          sync.Mutex
-	gate        sync.RWMutex // serializes shutdown/reconfigure against callbacks
-	cfg         pluginConfig
-	authority   Authority
-	leases      map[string]Lease
-	bound       map[string]string
-	requests    map[string]*requestLifecycle
-	stopping    bool
-	uncertain   bool
-	reloadFence bool
+	mu              sync.Mutex
+	gate            sync.RWMutex // serializes shutdown/reconfigure against callbacks
+	cfg             pluginConfig
+	authority       Authority
+	leases          map[string]Lease
+	bound           map[string]string
+	requests        map[string]*requestLifecycle
+	idleRequests    list.List
+	pending         map[string]pendingReservation // keyed by host execution RequestID
+	maintenanceStop chan struct{}
+	maintenanceDone chan struct{}
+	admissions      int
+	stopping        bool
+	uncertain       bool
+	reloadFence     bool
 }
 
 type requestLifecycle struct {
 	mu        sync.Mutex
+	users     int           // protected by state.mu; prevents pruning callbacks in progress
+	idle      *list.Element // protected by state.mu
+	started   bool          // before-auth supplied this host execution ID
 	terminal  bool
-	fenced    bool // lease renewal failed; do not admit another request
 	completed bool
 	lease     Lease
 	bound     string
-	stopBeat  chan struct{}
+	selected  string // 调度器本次尝试选中的账号，包含未配置限制的账号。
 }
 
 // postAuthInterceptRequest is the wire shape used by the post-auth
@@ -553,10 +566,10 @@ type postAuthInterceptRequest struct {
 }
 
 var localAuthorityShared = newLocalAuthority()
-var state = pluginState{cfg: defaultConfig(), authority: localAuthorityShared, leases: make(map[string]Lease), bound: make(map[string]string), requests: make(map[string]*requestLifecycle)}
+var state = pluginState{cfg: defaultConfig(), authority: localAuthorityShared, leases: make(map[string]Lease), bound: make(map[string]string), requests: make(map[string]*requestLifecycle), pending: make(map[string]pendingReservation)}
 
 func defaultConfig() pluginConfig {
-	return pluginConfig{Enabled: true, MaxConcurrency: defaultLimit, WarmReservedSlots: 0, WaitTimeout: defaultWait, Authority: "local", RedisPrefix: "cpa:concurrency"}
+	return pluginConfig{Enabled: true, MaxConcurrency: defaultLimit, WarmReservedSlots: 0, WaitTimeout: defaultWait, Authority: "local"}
 }
 
 func main() {}
@@ -617,6 +630,9 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 func cliproxyPluginShutdown() {
 	state.gate.Lock()
 	defer state.gate.Unlock()
+	schedulerDiagnostics.clear()
+	mixedRotation.clear()
+	stopMaintenance()
 	retireHostAuthWorker()
 	defer C.clear_host_api()
 	state.mu.Lock()
@@ -624,6 +640,7 @@ func cliproxyPluginShutdown() {
 	for _, lease := range state.leases {
 		leases = append(leases, lease)
 	}
+	pending := drainPendingLocked()
 	authority := state.authority
 	state.stopping = true
 	if len(leases) > 0 {
@@ -637,13 +654,9 @@ func cliproxyPluginShutdown() {
 	state.mu.Unlock()
 	for _, rs := range requests {
 		rs.mu.Lock()
-		if rs.stopBeat != nil {
-			close(rs.stopBeat)
-			rs.stopBeat = nil
-		}
 		rs.mu.Unlock()
 	}
-	for _, lease := range leases {
+	for _, lease := range append(leases, pending...) {
 		if authority != nil {
 			ctx, cancel := boundedAuthorityContext()
 			_ = authority.Release(ctx, lease)
@@ -696,6 +709,7 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 // state.stopping and fail closed. A timeout leaves the instance fenced and
 // authoritative; the host must not replace it.
 func quiesce(raw []byte) error {
+	schedulerDiagnostics.stop("plugin_stopping")
 	deadline := time.Now().Add(authorityCallTimeout)
 	if len(raw) > 0 {
 		var req quiesceRequest
@@ -708,10 +722,35 @@ func quiesce(raw []byte) error {
 	}
 	state.mu.Lock()
 	state.stopping = true
-	if len(state.leases) > 0 {
+	if len(state.leases) > 0 || state.admissions > 0 || pendingReservationCountLocked() > 0 {
 		state.reloadFence = true
 	}
 	state.mu.Unlock()
+	for {
+		state.mu.Lock()
+		admissions := state.admissions
+		state.mu.Unlock()
+		if admissions == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			state.mu.Lock()
+			state.reloadFence = true
+			state.mu.Unlock()
+			return context.DeadlineExceeded
+		}
+		time.Sleep(defaultPollInterval)
+	}
+	state.mu.Lock()
+	authority := state.authority
+	state.mu.Unlock()
+	if err := releasePendingReservations(authority); err != nil {
+		state.mu.Lock()
+		state.uncertain = true
+		state.reloadFence = true
+		state.mu.Unlock()
+		return err
+	}
 	for {
 		state.mu.Lock()
 		remaining := len(state.leases)
@@ -727,6 +766,123 @@ func quiesce(raw []byte) error {
 		}
 		time.Sleep(defaultPollInterval)
 	}
+}
+
+func beginAdmission() error {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.stopping || state.uncertain || state.authority == nil {
+		return &AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true}
+	}
+	startMaintenanceLocked()
+	state.admissions++
+	return nil
+}
+
+func endAdmission() {
+	state.mu.Lock()
+	if state.admissions > 0 {
+		state.admissions--
+	}
+	state.mu.Unlock()
+}
+
+func pendingReservationCountLocked() int {
+	return len(state.pending)
+}
+
+func drainPendingLocked() []Lease {
+	leases := make([]Lease, 0, pendingReservationCountLocked())
+	for requestID, reservation := range state.pending {
+		leases = append(leases, reservation.lease)
+		delete(state.pending, requestID)
+	}
+	return leases
+}
+
+func reservePending(requestID, authID string, lease Lease) {
+	state.mu.Lock()
+	state.pending[requestID] = pendingReservation{authID: authID, lease: lease, expiresAt: time.Now().Add(schedulerReservationTTL)}
+	state.mu.Unlock()
+}
+
+func popPending(requestID string) (pendingReservation, bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	reservation, ok := state.pending[requestID]
+	delete(state.pending, requestID)
+	return reservation, ok
+}
+
+func takePending(requestID, authID string) (pendingReservation, bool, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	reservation, ok := state.pending[requestID]
+	if ok && reservation.authID != authID {
+		// A stale callback for another account must not destroy the current
+		// attempt's reservation. Only its actual post-auth callback may take it.
+		return pendingReservation{}, false, requestIdentityError()
+	}
+	delete(state.pending, requestID)
+	return reservation, ok, nil
+}
+
+func releaseRequestLease(authority Authority, requestID string, rs *requestLifecycle) error {
+	if rs.lease.Token == "" {
+		return nil
+	}
+	if err := releaseLeases(authority, []Lease{rs.lease}); err != nil {
+		return err
+	}
+	state.mu.Lock()
+	delete(state.leases, requestID)
+	delete(state.bound, requestID)
+	state.mu.Unlock()
+	rs.lease, rs.bound = Lease{}, ""
+	return nil
+}
+
+func releaseRequestPending(authority Authority, requestID string) error {
+	if reservation, ok := popPending(requestID); ok {
+		return releaseLeases(authority, []Lease{reservation.lease})
+	}
+	return nil
+}
+
+func releaseLeases(authority Authority, leases []Lease) error {
+	for _, lease := range leases {
+		if authority == nil {
+			return ErrAuthorityUnavailable
+		}
+		ctx, cancel := boundedAuthorityContext()
+		err := authority.Release(ctx, lease)
+		cancel()
+		if err != nil {
+			markAuthorityUncertain()
+			return err
+		}
+	}
+	return nil
+}
+
+func expirePendingReservations(authority Authority, now time.Time) error {
+	state.mu.Lock()
+	var expired []Lease
+	for requestID, reservation := range state.pending {
+		if !now.Before(reservation.expiresAt) {
+			expired = append(expired, reservation.lease)
+			delete(state.pending, requestID)
+		}
+	}
+	state.mu.Unlock()
+	return releaseLeases(authority, expired)
+}
+
+func releasePendingReservations(authority Authority) error {
+	state.mu.Lock()
+	leases := drainPendingLocked()
+	state.mu.Unlock()
+	return releaseLeases(authority, leases)
 }
 
 func configure(raw []byte) error {
@@ -749,19 +905,11 @@ func configure(raw []byte) error {
 			return err
 		}
 	}
-	if cfg.MaxConcurrency < 1 {
-		return fmt.Errorf("max_concurrency must be greater than zero")
-	}
 	if cfg.WarmReservedSlots < 0 {
 		return fmt.Errorf("warm_reserved_slots must not be negative")
 	}
-	if cfg.MaxConcurrency <= 1 {
-		cfg.WarmReservedSlots = 0
-	} else if cfg.WarmReservedSlots == 0 {
-		cfg.WarmReservedSlots = minInt(cfg.MaxConcurrency-1, maxInt(1, (cfg.MaxConcurrency+4)/5))
-	}
-	if cfg.WarmReservedSlots >= cfg.MaxConcurrency {
-		cfg.WarmReservedSlots = cfg.MaxConcurrency - 1
+	if err := cfg.normalizeAccountLimits(); err != nil {
+		return err
 	}
 	if cfg.WaitTimeout < 0 {
 		return fmt.Errorf("wait_timeout must not be negative")
@@ -773,99 +921,161 @@ func configure(raw []byte) error {
 	if cfg.Authority == "" {
 		cfg.Authority = "local"
 	}
-	if cfg.Authority != "local" && cfg.Authority != "redis" {
-		return fmt.Errorf("authority must be local or redis")
-	}
-	if cfg.Authority == "redis" && strings.TrimSpace(cfg.RedisAddr) == "" {
-		return fmt.Errorf("redis_addr is required when authority is redis")
+	if cfg.Authority != "local" {
+		return fmt.Errorf("this fork supports only authority: local")
 	}
 	state.mu.Lock()
 	state.stopping = false
-	// Do not clear an uncertainty while leases remain.  In particular, a
-	// renewal failure may have left a running request without a fenced lease;
-	// admitting new work before that request completes would permit oversell.
-	if len(state.leases) == 0 {
+	// A shutdown fence must survive reconfiguration until late completions drain.
+	if len(state.leases) == 0 && len(state.pending) == 0 {
 		state.uncertain = false
+		state.reloadFence = false
 	}
-	if len(state.leases) > 0 && state.cfg.Authority != "" && state.cfg.Authority != cfg.Authority {
-		state.mu.Unlock()
-		return fmt.Errorf("cannot change concurrency authority while requests are in flight")
-	}
-	previousAuthority := state.cfg.Authority
-	materialRedisChange := previousAuthority == "redis" && cfg.Authority == "redis" &&
-		(state.cfg.RedisAddr != cfg.RedisAddr || state.cfg.RedisPassword != cfg.RedisPassword || state.cfg.RedisDB != cfg.RedisDB || state.cfg.RedisPrefix != cfg.RedisPrefix)
-	if materialRedisChange && len(state.leases) > 0 {
-		state.mu.Unlock()
-		return fmt.Errorf("cannot change Redis authority configuration while requests are in flight")
-	}
+	schedulerDiagnostics.stop("configuration_changed")
+	mixedRotation.clear()
 	state.cfg = cfg
-	if cfg.Authority == "local" {
-		if previousAuthority != "local" || state.authority == nil {
-			state.authority = localAuthorityShared
-		}
-	} else if previousAuthority != "redis" || state.authority == nil || materialRedisChange {
-		state.authority = newRedisAuthority(redisNetClient{addr: cfg.RedisAddr, password: cfg.RedisPassword, db: cfg.RedisDB}, cfg.RedisPrefix)
-	}
+	state.authority = localAuthorityShared
 	state.mu.Unlock()
 	return nil
 }
 
 func pluginRegistration() registration {
-	return registration{SchemaVersion: pluginabi.SchemaVersion, Metadata: pluginapi.Metadata{Name: pluginID, Version: "0.1.8", Author: "tsunheimat", GitHubRepository: "https://github.com/tsunheimat/cpa-courrency-plugin", ConfigFields: []pluginapi.ConfigField{
-		{Name: "max_concurrency", Type: pluginapi.ConfigFieldTypeInteger, Description: "Hard per-account in-flight limit."},
-		{Name: "warm_reserved_slots", Type: pluginapi.ConfigFieldTypeInteger, Description: "Reserved slots for verified warm/strict affinity."},
-		{Name: "wait_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "Bounded admission wait (Go duration, for example 50ms)."},
-		{Name: "authority", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"local", "redis"}, Description: "Lease authority; Redis requires redis_addr."},
-		{Name: "redis_prefix", Type: pluginapi.ConfigFieldTypeString, Description: "Redis key prefix; account identities are hashed."},
-		{Name: "redis_addr", Type: pluginapi.ConfigFieldTypeString, Description: "Redis address when authority is redis."},
-		{Name: "redis_password", Type: pluginapi.ConfigFieldTypeString, Description: "Redis password when authority is redis."},
-		{Name: "redis_db", Type: pluginapi.ConfigFieldTypeInteger, Description: "Redis database number."},
+	return registration{SchemaVersion: pluginabi.SchemaVersion, Metadata: pluginapi.Metadata{Name: pluginID, Version: "0.1.10", Author: "impace", GitHubRepository: "https://github.com/impace/cpa-courrency-plugin", ConfigFields: []pluginapi.ConfigField{
+		// CPA's ConfigField has no read-only attribute. The account map is managed
+		// by the dedicated editor instead of exposing a second generic input.
+		{Name: "warm_reserved_slots", Type: pluginapi.ConfigFieldTypeInteger, Description: "为热请求预留的并发名额，默认 0，表示冷热请求共享全部名额；非零值必须小于每个账号的实际并发上限。账号名单请在“账号并发配置”页面管理。"},
+		{Name: "wait_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "并发名额已满时的最长准入等待时间，使用 Go 时长格式，例如 50ms；默认 50ms，不能为负数。"},
+		{Name: "authority", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"local"}, Description: "并发计数范围，仅支持 local（当前 CPA 进程内）；多个 CPA 进程之间不共享计数。"},
 	}}, Capabilities: registrationCapabilities{Scheduler: true, RequestInterceptor: true, RequestInterceptorEnforcesAdmission: true, RequestLifecyclePlugin: true, ManagementAPI: true}}
 }
 
-func schedulerPick(raw []byte) ([]byte, error) {
+func schedulerPick(raw []byte) (out []byte, resultErr error) {
 	state.gate.RLock()
 	defer state.gate.RUnlock()
 	var req pluginapi.SchedulerPickRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
+	requestID := strings.TrimSpace(http.Header(req.Options.Headers).Get(reservationRequestHeader))
 	state.mu.Lock()
-	cfg, authority, stopping, uncertain := state.cfg, state.authority, state.stopping, state.uncertain
+	cfg, authority := state.cfg, state.authority
+	tracked := state.requests[requestID] != nil
 	state.mu.Unlock()
-	if !cfg.Enabled {
+	trace := schedulerDiagnostics.begin("scheduler", requestID)
+	defer func() { trace.finish(resultErr) }()
+	if (!cfg.Enabled || len(cfg.AccountLimits) == 0) && !tracked {
+		trace.decide("plugin_disabled_or_empty_policy", "", false)
 		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
-	if authority == nil || stopping || uncertain {
-		return nil, &AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true}
+	if err := beginAdmission(); err != nil {
+		return nil, err
+	}
+	defer endAdmission()
+	rs, err := retainRequest(requestID, false)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseRequest(requestID, rs)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if !rs.started || rs.terminal {
+		return nil, requestIdentityError()
+	}
+	trace.previousAttempt(rs.bound, rs.lease.Token != "")
+	// A new scheduler call starts a new attempt after the previous upstream
+	// attempt ended. Release its slot before ranking, including same-account retry.
+	if err := releaseRequestLease(authority, requestID, rs); err != nil {
+		return nil, authorityError(err)
+	}
+	if err := releaseRequestPending(authority, requestID); err != nil {
+		return nil, authorityError(err)
+	}
+	rs.selected = ""
+	if !cfg.Enabled || len(cfg.AccountLimits) == 0 {
+		trace.decide("plugin_disabled_or_empty_policy", "", false)
+		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
 	}
 	ids := make([]string, 0, len(req.Candidates))
-	seen := make(map[string]struct{}, len(req.Candidates))
+	priorities := make(map[string]int, len(req.Candidates))
+	highestPriority, hasPriority := 0, false
 	for _, c := range req.Candidates {
 		if id := canonicalAuthID(c.ID); id != "" {
-			if _, ok := seen[id]; ok {
+			if _, ok := priorities[id]; ok {
 				continue
 			}
-			seen[id] = struct{}{}
+			priorities[id] = c.Priority
 			ids = append(ids, id)
+			if !hasPriority || c.Priority > highestPriority {
+				highestPriority, hasPriority = c.Priority, true
+			}
 		}
 	}
+	trace.candidatesWithPriorities(ids, cfg, priorities, highestPriority, hasPriority)
+	// Respect the host priority tier before applying local capacity or rotation.
+	priorityIDs := ids[:0]
+	for _, id := range ids {
+		if priorities[id] == highestPriority {
+			priorityIDs = append(priorityIDs, id)
+		}
+	}
+	ids = priorityIDs
 	if len(ids) == 0 {
 		return nil, &AdmissionError{Code: "account_concurrency_limit", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "no protected account is available"}
 	}
+	protected, unlisted := false, false
+	for _, id := range ids {
+		if cfg.limitFor(id) > 0 {
+			protected = true
+		} else {
+			unlisted = true
+		}
+	}
+	if !protected {
+		// 该候选池完全不受限，保留 CPA 原有选择策略。
+		trace.decide("no_limited_candidate_host_selects", "", false)
+		return okEnvelope(pluginapi.SchedulerPickResponse{Handled: false})
+	}
 	hint, strict, warm := affinityHint(req.Options.Metadata)
+	trace.affinity(hint, strict, warm)
+	if warm && hint != "" {
+		matched := false
+		for _, id := range ids {
+			if id == hint {
+				if cfg.limitFor(id) == 0 {
+					rs.selected = id
+					trace.decide("unlisted_warm_affinity", id, true)
+					return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, AuthID: id})
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			warm = false
+		}
+	}
+	class := classCold
+	if warm {
+		class = classWarm
+	}
+	trace.affinity(hint, strict, warm)
+	ctx, cancel := boundedAuthorityContext()
+	defer cancel()
 	if strict && hint != "" {
 		for _, id := range ids {
 			if id == hint {
-				ctx, cancel := boundedAuthorityContext()
-				u, err := authority.Snapshot(ctx, accountKey("cpa", id), cfg.MaxConcurrency, cfg.WarmReservedSlots)
-				cancel()
+				lease, err := authority.TryAcquire(ctx, accountKey("cpa", id), cfg.limitFor(id), cfg.WarmReservedSlots, class)
+				trace.reserve(id, err)
 				if err != nil {
+					var capacity *AdmissionError
+					if errors.As(err, &capacity) && capacity.Code == "account_concurrency_limit" {
+						return nil, err
+					}
 					return nil, authorityError(err)
 				}
-				if u.InFlight >= cfg.MaxConcurrency {
-					return nil, &AdmissionError{Code: "account_concurrency_limit", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "account concurrency limit reached"}
-				}
+				reservePending(requestID, id, lease)
+				rs.selected = id
+				trace.decide("strict_affinity", id, true)
 				return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, AuthID: id})
 			}
 		}
@@ -873,17 +1083,20 @@ func schedulerPick(raw []byte) ([]byte, error) {
 	if warm {
 		ids = preferHint(ids, hint)
 	}
-	ctx, cancel := boundedAuthorityContext()
-	defer cancel()
-	selected, err := chooseCandidate(ctx, authority, ids, cfg.MaxConcurrency, cfg.WarmReservedSlots, func() requestClass {
-		if warm {
-			return classWarm
-		}
-		return classCold
-	}())
+	reason := "occupancy_ranking"
+	if unlisted {
+		reason = "mixed_round_robin"
+	}
+	trace.decide(reason, "", true)
+	selected, lease, err := chooseAndReserveObserved(ctx, authority, ids, cfg, class, trace)
 	if err != nil {
 		return nil, authorityError(err)
 	}
+	if lease.Token != "" {
+		reservePending(requestID, selected, lease)
+	}
+	rs.selected = selected
+	trace.decide(reason, selected, true)
 	return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, AuthID: selected})
 }
 
@@ -904,7 +1117,42 @@ func interceptBefore(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	state.gate.RLock()
+	defer state.gate.RUnlock()
+	state.mu.Lock()
+	enabled := state.cfg.Enabled && len(state.cfg.AccountLimits) > 0
+	state.mu.Unlock()
+	if !enabled {
+		return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	}
+	if err := beginAdmission(); err != nil {
+		return admissionResponse(err.(*AdmissionError))
+	}
+	defer endAdmission()
+	requestID := strings.TrimSpace(req.RequestID)
+	rs, err := retainRequest(requestID, true)
+	if err != nil {
+		return admissionResponse(err.(*AdmissionError))
+	}
+	defer releaseRequest(requestID, rs)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.terminal {
+		return admissionResponse(requestIdentityError())
+	}
+	rs.started = true
+	headers := req.Headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	// Always overwrite client input with the host-generated execution ID.
+	for name := range headers {
+		if strings.EqualFold(name, reservationRequestHeader) {
+			delete(headers, name)
+		}
+	}
+	headers.Set(reservationRequestHeader, requestID)
+	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: headers, Body: req.Body, ClearHeaders: []string{reservationRequestHeader}})
 }
 
 func interceptAfter(raw []byte) ([]byte, error) {
@@ -912,34 +1160,56 @@ func interceptAfter(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	req.RequestID = strings.TrimSpace(req.RequestID)
-	if req.RequestID == "" {
-		return admissionResponse(&AdmissionError{Code: "invalid_request_id", HTTPStatus: http.StatusBadRequest, Message: "request_id is required"})
+	headers := req.Headers.Clone()
+	for name := range headers {
+		if strings.EqualFold(name, reservationRequestHeader) {
+			delete(headers, name)
+		}
 	}
+	response := pluginapi.RequestInterceptResponse{Headers: headers, Body: req.Body, ClearHeaders: []string{reservationRequestHeader}}
+	req.RequestID = strings.TrimSpace(req.RequestID)
 	state.gate.RLock()
 	defer state.gate.RUnlock()
 	state.mu.Lock()
 	cfg, authority := state.cfg, state.authority
-	if state.stopping || state.uncertain {
-		state.mu.Unlock()
-		return admissionResponse(&AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true})
-	}
+	tracked := state.requests[req.RequestID] != nil
 	state.mu.Unlock()
-	if !cfg.Enabled {
-		return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	trace := schedulerDiagnostics.begin("post_auth", req.RequestID)
+	defer trace.finish(nil)
+	if (!cfg.Enabled || len(cfg.AccountLimits) == 0) && !tracked {
+		trace.decide("plugin_disabled_or_empty_policy", "", false)
+		return okEnvelope(response)
 	}
+	if req.RequestID == "" {
+		return trace.admission(&AdmissionError{Code: "invalid_request_id", HTTPStatus: http.StatusBadRequest, Message: "request_id is required"})
+	}
+	if err := beginAdmission(); err != nil {
+		var admission *AdmissionError
+		if errors.As(err, &admission) {
+			return trace.admission(admission)
+		}
+		return trace.admission(nil)
+	}
+	defer endAdmission()
 	authID, identityErr := selectedAccountID(req.Metadata, req.AuthID)
 	if identityErr != nil {
-		return admissionResponse(identityErr)
+		return trace.admission(identityErr)
 	}
+	limit := 0
+	if cfg.Enabled {
+		limit = cfg.limitFor(authID)
+	}
+	trace.decide("admitted", authID, true)
+	trace.admissionAccount(limit)
 
-	state.mu.Lock()
-	rs := state.requests[req.RequestID]
-	if rs == nil {
-		rs = &requestLifecycle{}
-		state.requests[req.RequestID] = rs
+	rs, stateErr := retainRequest(req.RequestID, false)
+	if stateErr != nil {
+		if limit == 0 {
+			return okEnvelope(response)
+		}
+		return trace.admission(stateErr.(*AdmissionError))
 	}
-	state.mu.Unlock()
+	defer releaseRequest(req.RequestID, rs)
 	class := classCold
 	hint, _, warm := affinityHint(req.Metadata)
 	// A verified binding reserves warm capacity only while executing on the
@@ -953,7 +1223,7 @@ func interceptAfter(raw []byte) ([]byte, error) {
 	}
 	key := accountKey("cpa", authID)
 	if authority == nil {
-		return admissionResponse(&AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true})
+		return trace.admission(&AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true})
 	}
 	ctx := context.Background()
 	if cfg.WaitTimeout > 0 {
@@ -963,33 +1233,43 @@ func interceptAfter(raw []byte) ([]byte, error) {
 	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	if rs.fenced {
-		return admissionResponse(&AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true})
-	}
 	if rs.terminal {
-		return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+		return trace.admission(requestIdentityError())
 	}
-	old, bound := rs.lease, rs.bound
-	if bound == authID && old.Token != "" {
-		return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	if rs.selected != "" && rs.selected != authID {
+		return trace.admission(requestIdentityError())
 	}
-	if old.Token != "" {
-		ctxRelease, cancelRelease := boundedAuthorityContext()
-		errRelease := authority.Release(ctxRelease, old)
-		cancelRelease()
-		if errRelease != nil {
-			markAuthorityUncertain()
-			return admissionResponse(&AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true})
+	if rs.bound == authID && rs.lease.Token != "" {
+		trace.admissionPath("already_bound")
+		return okEnvelope(response)
+	}
+	if err := releaseRequestLease(authority, req.RequestID, rs); err != nil {
+		return trace.admission(authorityError(err).(*AdmissionError))
+	}
+	reservation, reserved, reservationErr := takePending(req.RequestID, authID)
+	if reservationErr != nil {
+		return trace.admission(reservationErr.(*AdmissionError))
+	}
+	// Policy removal stops new acquisitions, not the handoff of a live slot.
+	// Retain that slot (and its original class) until execution completes, even
+	// if the plugin was disabled or the account was removed between callbacks.
+	if reserved && ((limit > 0 && reservation.lease.Class != class) || !time.Now().Before(reservation.expiresAt)) {
+		if err := releaseLeases(authority, []Lease{reservation.lease}); err != nil {
+			return trace.admission(authorityError(err).(*AdmissionError))
 		}
-		state.mu.Lock()
-		delete(state.leases, req.RequestID)
-		delete(state.bound, req.RequestID)
-		state.mu.Unlock()
-		rs.lease = Lease{}
-		rs.bound = ""
-		stopHeartbeat(rs)
+		reserved = false
 	}
-	lease, err := authority.Acquire(ctx, key, cfg.MaxConcurrency, cfg.WarmReservedSlots, class)
+	if !reserved && limit == 0 {
+		return okEnvelope(response)
+	}
+	lease := reservation.lease
+	var err error
+	if !reserved {
+		trace.admissionPath("direct_acquire")
+		lease, err = authority.Acquire(ctx, key, limit, cfg.WarmReservedSlots, class)
+	} else {
+		trace.admissionPath("reservation_handoff")
+	}
 	if err != nil {
 		var capacity *AdmissionError
 		isCapacity := errors.As(err, &capacity) && capacity.Code == "account_concurrency_limit"
@@ -1003,15 +1283,14 @@ func interceptAfter(raw []byte) ([]byte, error) {
 		if !errors.As(err, &ae) {
 			ae = &AdmissionError{Code: "account_concurrency_authority_unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "concurrency authority unavailable", Authority: true}
 		}
-		return admissionResponse(ae)
+		return trace.admission(ae)
 	}
 	state.mu.Lock()
 	state.leases[req.RequestID] = lease
 	state.bound[req.RequestID] = authID
 	state.mu.Unlock()
 	rs.lease, rs.bound = lease, authID
-	startHeartbeat(rs, authority, lease)
-	return okEnvelope(pluginapi.RequestInterceptResponse{Headers: req.Headers, Body: req.Body})
+	return okEnvelope(response)
 }
 
 func complete(raw []byte) ([]byte, error) {
@@ -1025,46 +1304,45 @@ func complete(raw []byte) ([]byte, error) {
 	}
 	state.gate.RLock()
 	defer state.gate.RUnlock()
-	state.mu.Lock()
-	rs := state.requests[req.RequestID]
-	if rs == nil {
-		rs = &requestLifecycle{}
-		state.requests[req.RequestID] = rs
+	rs, stateErr := retainRequest(req.RequestID, false)
+	if stateErr != nil {
+		// 未知或已回收的完成回调没有本地资源，不创建历史记录。
+		return okEnvelope(struct{}{})
 	}
-	state.mu.Unlock()
+	defer releaseRequest(req.RequestID, rs)
 	rs.mu.Lock()
 	if rs.completed {
 		rs.mu.Unlock()
 		return okEnvelope(struct{}{})
 	}
 	rs.terminal = true
-	rs.completed = true
-	lease := rs.lease
-	ok := lease.Token != ""
-	stopHeartbeat(rs)
 	state.mu.Lock()
 	authority := state.authority
 	state.mu.Unlock()
-	// Keep the lease visible to quiesce until its authority release succeeds.
-	// Otherwise quiesce could report a safe drain while a slow or failed Redis
-	// release still leaves the retiring instance authoritative.
+	if err := releaseRequestPending(authority, req.RequestID); err != nil {
+		rs.mu.Unlock()
+		return okEnvelope(struct{}{})
+	}
+	lease := rs.lease
+	ok := lease.Token != ""
+	// Keep the lease visible to quiesce until its release succeeds.
 	if ok && authority != nil {
 		ctx, cancel := boundedAuthorityContext()
 		err := authority.Release(ctx, lease)
 		cancel()
 		if err != nil {
 			markAuthorityUncertain()
-			rs.fenced = true
 			rs.mu.Unlock()
 			return okEnvelope(struct{}{})
 		}
 	}
 	rs.lease = Lease{}
 	rs.bound = ""
+	rs.completed = true
 	state.mu.Lock()
 	delete(state.leases, req.RequestID)
 	delete(state.bound, req.RequestID)
-	if len(state.leases) == 0 && state.reloadFence {
+	if len(state.leases) == 0 && len(state.pending) == 0 && state.reloadFence {
 		state.uncertain = false
 		state.reloadFence = false
 	}
@@ -1077,70 +1355,6 @@ func markAuthorityUncertain() {
 	state.mu.Lock()
 	state.uncertain = true
 	state.mu.Unlock()
-}
-
-func startHeartbeat(rs *requestLifecycle, authority Authority, lease Lease) {
-	startHeartbeatWithInterval(rs, authority, lease, leaseRenewInterval)
-}
-
-func startHeartbeatWithInterval(rs *requestLifecycle, authority Authority, lease Lease, interval time.Duration) {
-	if authority == nil || lease.Token == "" {
-		return
-	}
-	stopHeartbeat(rs)
-	stop := make(chan struct{})
-	rs.stopBeat = stop
-	go func() {
-		if interval <= 0 {
-			interval = leaseRenewInterval
-		}
-		t := time.NewTicker(interval)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				rs.mu.Lock()
-				if rs.terminal || rs.lease.Token != lease.Token {
-					rs.mu.Unlock()
-					return
-				}
-				ctx, cancel := boundedAuthorityContext()
-				err := authority.Renew(ctx, lease)
-				cancel()
-				if err != nil {
-					// Best-effort distributed fencing. Redis authorities persist this
-					// marker so another instance cannot acquire the account after the
-					// lease expires. If the partition also prevents Fence, the Redis
-					// acquire script fences on observing expiry.
-					if fencer, ok := authority.(interface {
-						Fence(context.Context, Lease) error
-					}); ok {
-						ctxFence, cancelFence := boundedAuthorityContext()
-						_ = fencer.Fence(ctxFence, lease)
-						cancelFence()
-					}
-					rs.terminal = true
-					rs.fenced = true
-					rs.mu.Unlock()
-					// Renewal uncertainty fences this request and fails closed for all
-					// future admissions. Reconfigure cannot clear uncertainty while the
-					// lease remains in state.leases.
-					markAuthorityUncertain()
-					return
-				}
-				rs.mu.Unlock()
-			case <-stop:
-				return
-			}
-		}
-	}()
-}
-
-func stopHeartbeat(rs *requestLifecycle) {
-	if rs.stopBeat != nil {
-		close(rs.stopBeat)
-		rs.stopBeat = nil
-	}
 }
 
 func admissionResponse(err *AdmissionError) ([]byte, error) {
@@ -1162,11 +1376,6 @@ func admissionResponse(err *AdmissionError) ([]byte, error) {
 func boundedAuthorityContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), authorityCallTimeout)
 }
-
-// Account IDs are canonicalized by trimming surrounding whitespace only.
-// Case and all interior characters remain significant; distinct IDs therefore
-// cannot silently alias except for this documented whitespace normalization.
-func canonicalAuthID(id string) string { return strings.TrimSpace(id) }
 
 func selectedAccountID(metadata map[string]any, explicitRaw json.RawMessage) (string, *AdmissionError) {
 	explicit := ""
@@ -1256,12 +1465,6 @@ func preferHint(ids []string, hint string) []string {
 		}
 	}
 	return out
-}
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 func maxInt(a, b int) int {
 	if a > b {

@@ -19,8 +19,8 @@ if ! grep -Fq "\"version\": \"$version\"" registry.json; then
   echo "registry.json does not declare version $version" >&2
   exit 1
 fi
-if ! grep -Fq "Current release: \`v$version\`" README.md; then
-  echo "README.md does not declare release v$version" >&2
+if ! grep -Fq "Target release: \`v$version\`" README.md; then
+  echo "README.md does not declare target release v$version" >&2
   exit 1
 fi
 
@@ -36,13 +36,13 @@ case "$target_goos/$target_goarch" in
 esac
 
 case "$target_goos" in
-  linux) library="cpa-account-concurrency.so" ;;
-  darwin) library="cpa-account-concurrency.dylib" ;;
-  windows) library="cpa-account-concurrency.dll" ;;
+  linux) library="cpa-account-concurrency-impace.so" ;;
+  darwin) library="cpa-account-concurrency-impace.dylib" ;;
+  windows) library="cpa-account-concurrency-impace.dll" ;;
 esac
 
 artifact_dir="${ARTIFACT_DIR:-dist}"
-archive="cpa-account-concurrency_${version}_${target_goos}_${target_goarch}.zip"
+archive="cpa-account-concurrency-impace_${version}_${target_goos}_${target_goarch}.zip"
 
 mkdir -p "$artifact_dir"
 rm -f "$artifact_dir/$archive" "$artifact_dir/$library" "$artifact_dir/checksums.txt"

@@ -1,4 +1,4 @@
-module cpa-account-concurrency
+module cpa-account-concurrency-impace
 
 go 1.26.0
 

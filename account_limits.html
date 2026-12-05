@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>账号并发配置</title>
+<style>
+/* CPA_MANAGEMENT_STYLES */
+</style>
+</head>
+<body>
+<main class="page-shell">
+<header class="page-header"><h1>账号并发配置</h1></header>
+<nav class="page-nav" aria-label="功能导航">
+<div class="nav-tabs"><a class="nav-link" href="ui">并发用量</a><a class="nav-link" href="account-limits" aria-current="page">账号并发配置</a></div>
+<button id="refresh" class="refresh-button" type="button" aria-label="刷新账号与配置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11A8 8 0 0 0 6 6L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></svg><span>刷新</span></button>
+</nav>
+<section id="management-auth" class="panel settings" aria-labelledby="key-title">
+<div class="section-heading"><h2 id="key-title">管理认证</h2></div>
+<form id="key-form" class="key-form">
+<label for="management-key">CPA 管理密钥<input id="management-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="key-note" placeholder="请输入管理密钥"></label>
+<label class="remember-key"><input id="remember-key" type="checkbox">在此浏览器长期记住</label>
+<div class="form-actions"><button id="save-key" class="primary" type="submit">连接</button><button id="clear-key" type="button">清除</button></div>
+</form>
+<details class="storage-details"><summary>密钥存储说明</summary><p id="key-note">默认仅保存在当前标签页，关闭后通常清除；浏览器恢复会话时可能恢复。勾选后才长期记住。同源脚本仍可读取；清除仅移除浏览器副本，不撤销 CPA 服务端密钥。旧版密钥副本在更新后清理。</p></details>
+<p id="key-status" class="key-message" role="status" aria-live="polite"></p>
+</section>
+<section class="panel limits-panel" aria-labelledby="limits-title">
+<div class="section-heading"><div><h2 id="limits-title">账号并发上限</h2><p id="defaults" class="section-description">未配置账号不限制。</p></div></div>
+<p id="status" class="status" role="status" aria-live="polite">正在加载配置……</p>
+<fieldset id="editor" disabled>
+<div class="provider-filter"><label for="provider-filter">AI 提供商<select id="provider-filter" aria-describedby="provider-hint provider-status"></select></label><p id="provider-hint" class="hint">按宿主“AI 提供商”页的连接筛选，每个密钥仍独立设置并发上限。</p></div>
+<p id="provider-status" class="hint" role="status" aria-live="polite"></p>
+<p id="identity-note" class="hint">更换 API Key 可能改变运行时认证 ID，原限制不会自动转移，请为新账号重新设置。当前账号列表未匹配的限制会保留在下方，可单独移除。</p>
+<form id="limit-form" class="form-grid">
+<label for="auth-id">账号 / 密钥<select id="auth-id" required aria-describedby="selected-hint identity-note"></select></label>
+<label for="limit">并发上限<input id="limit" type="number" min="1" step="1" required></label>
+<div class="form-actions"><button id="save-limit" class="primary" type="submit">保存上限</button><button id="reset-limit" type="button">移除限制</button></div>
+</form>
+<p id="selected-hint" class="hint selected-hint"></p>
+</fieldset>
+<div class="table-heading"><h3 id="overrides-title">已配置账号</h3><span id="empty" class="hint">尚未加载。</span></div>
+<div class="table-scroll"><table class="override-table"><thead><tr><th scope="col">账号 / 运行时认证 ID</th><th scope="col">AI 提供商 / 连接</th><th scope="col">并发上限</th><th scope="col">操作</th></tr></thead><tbody id="overrides"></tbody></table></div>
+</section>
+</main>
+<script>
+(function () {
+  'use strict';
+  /* CPA_MANAGEMENT_AUTH */
+  /* CPA_MANAGEMENT_PROVIDERS */
+  // CPA keys saved configuration by the discovered library ID, which can differ
+  // from this fork's metadata name when an older library filename is retained.
+  const resource = globalThis.location?.pathname.match(/^(.*?)\/v0\/resource\/plugins\/([^/]+)\//);
+  const managementBase = (resource ? resource[1] : '') + '/v0/management';
+  const configID = resource ? resource[2] : 'cpa-account-concurrency-impace';
+  const configAPI = managementBase + '/plugins/' + configID + '/config';
+  const runtimeAPI = managementBase + '/plugins/cpa-account-concurrency-impace/runtime-config';
+  const runtimeAccountsAPI = managementBase + '/plugins/cpa-account-concurrency-impace/runtime-accounts';
+  const providersAPI = (resource ? resource[1] : '') + '/v8/management/config';
+  const authAPI = managementBase + '/auth-files';
+  const el = id => document.getElementById(id);
+  const status = el('status'), select = el('auth-id'), input = el('limit'), providerSelect = el('provider-filter');
+  let current = null, files = [], connections = [], busy = false;
+  const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const text = value => typeof value === 'string' ? value.trim() : '';
+
+  function readKey() {
+    return CPAAuth.read();
+  }
+  function controls() {
+    el('editor').disabled = busy || !current;
+    for (const id of ['save-key', 'clear-key', 'refresh', 'management-key', 'remember-key']) el(id).disabled = busy;
+    el('reset-limit').disabled = !current || !own(current.limits, select.value);
+    for (const button of el('overrides').querySelectorAll('button')) button.disabled = busy || !current;
+  }
+  async function run(work) {
+    if (busy) return;
+    busy = true; controls();
+    try { await work(); }
+    catch (error) { status.textContent = error.message || '操作失败，请刷新后重试。'; }
+    finally { busy = false; controls(); }
+  }
+  async function request(path, method = 'GET', body) {
+    const key = readKey();
+    if (!key) throw new Error('请先保存 CPA 管理密钥。');
+    const headers = {'X-Management-Key': key};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(path, {method, headers, credentials: 'same-origin', cache: 'no-store',
+        redirect: 'error', signal: AbortSignal.timeout(10000),
+        body: body === undefined ? undefined : JSON.stringify(body)});
+    } catch (_) { throw new Error('无法连接 CPA 或请求超时，请刷新后核对配置。'); }
+    if (response.status === 401 || response.status === 403) throw new Error('管理认证失败，请检查管理密钥。');
+    if (response.status === 404) {
+      const target = path === configAPI ? '插件配置（宿主 ID：' + configID + '）' :
+        path === authAPI ? '认证账号列表' : path === providersAPI ? 'AI 提供商配置' :
+        path === runtimeAccountsAPI ? '运行时账号索引' : '运行中配置';
+      const error = new Error('CPA 未找到' + target + '接口（HTTP 404），请核对插件加载状态及 CPA 版本。');
+      error.status = 404; throw error;
+    }
+    if (!response.ok) throw new Error('CPA 操作失败（HTTP ' + response.status + '），请刷新后核对配置。');
+    if (method !== 'GET') return;
+    try { return await response.json(); }
+    catch (_) { throw new Error('CPA 返回的数据格式不正确，无法确认配置。'); }
+  }
+  async function readConfig() {
+    const cfg = await request(configAPI);
+    if (!object(cfg)) throw new Error('插件配置必须为对象。');
+    const reserved = cfg.warm_reserved_slots ?? 0;
+    if (!Number.isSafeInteger(reserved) || reserved < 0)
+      throw new Error('热请求预留配置无效，请先在插件设置中修正。');
+    const raw = cfg.account_limits ?? {};
+    if (!object(raw)) throw new Error('account_limits 必须为对象，请先修正宿主配置文件。');
+    const limits = Object.create(null);
+    for (const [key, value] of Object.entries(raw)) {
+      const id = key.trim();
+      if (!id || own(limits, id) || !Number.isSafeInteger(value) || value <= reserved)
+        throw new Error('已有账号独立上限无效，请先修正宿主配置文件。');
+      limits[id] = value;
+    }
+    return {reserved, limits, enabled: cfg.enabled !== false};
+  }
+  async function runtimeStatus(cfg) {
+    try {
+      const live = await request(runtimeAPI);
+      const expected = Object.entries(cfg.limits).sort(([a], [b]) => a.localeCompare(b));
+      const actual = Object.entries(live.account_limits || {}).sort(([a], [b]) => a.localeCompare(b));
+      if (live.plugin_id === 'cpa-account-concurrency-impace' && live.ready && live.enabled === cfg.enabled &&
+          live.warm_reserved_slots === cfg.reserved && JSON.stringify(actual) === JSON.stringify(expected))
+        return cfg.enabled ? '运行中配置已核对一致。' : '运行中配置已核对一致，但插件已停用，不执行限制。';
+    } catch (_) {}
+    return '运行中配置尚未确认，请稍后刷新核对宿主重载结果。';
+  }
+  async function readProviderConnections() {
+    const runtime = await request(runtimeAccountsAPI);
+    if (!object(runtime))
+      throw new Error('运行时账号索引格式不正确。');
+    return CPAProviders.read(request, providersAPI, managementBase, runtime.accounts);
+  }
+  function accountOptions() {
+    const options = new Map();
+    for (const file of files) {
+      const id = (typeof file.id === 'string' ? file.id.trim() : '') ||
+        (typeof file.name === 'string' ? file.name.trim() : '');
+      if (!id) continue;
+      const name = typeof file.name === 'string' && file.name.trim() ? file.name.trim() : id;
+      const note = file.disabled ? '（已停用）' : file.unavailable ? '（暂不可用）' : '';
+      options.set(id, {label: name + (name === id ? '' : ' [' + id + ']') + note, providers: new Map(), fromFile: true});
+    }
+    for (const connection of connections)
+      for (const account of connection.accounts) {
+        if (!options.has(account.id)) options.set(account.id,
+          {label: account.label + (account.disabled ? '（已停用）' : ''), providers: new Map(), fromFile: false});
+        options.get(account.id).providers.set(connection.key, connection.label);
+      }
+    return options;
+  }
+  const providerLabel = account => [...account.providers.values()].join('、') || (account.fromFile ? '认证文件' : '未关联 AI 提供商');
+  const matchesProvider = (account, key) => !key || account.providers.has(key) ||
+    (key === 'auth-files' && account.fromFile);
+  function renderProviders(options, preferred) {
+    const providers = new Map(connections.map(connection => [connection.key, connection.label + (connection.disabled ? '（已停用）' : '')]));
+    for (const account of options.values()) {
+      if (account.fromFile) providers.set('auth-files', '认证文件');
+    }
+    if (Object.keys(current.limits).some(id => !options.has(id))) providers.set('unmatched', '当前列表未匹配（保留限制）');
+    providerSelect.replaceChildren();
+    const all = document.createElement('option');
+    all.value = ''; all.textContent = '全部账号 / 连接'; providerSelect.append(all);
+    for (const [value, label] of [...providers].sort((a, b) => a[1].localeCompare(b[1]))) {
+      const option = document.createElement('option');
+      option.value = value; option.textContent = label; providerSelect.append(option);
+    }
+    providerSelect.value = providers.has(preferred) ? preferred : '';
+  }
+  function selected() {
+    if (!current) return;
+    const id = select.value;
+    input.min = String(current.reserved + 1);
+    input.value = own(current.limits, id) ? String(current.limits[id]) : '';
+    el('selected-hint').textContent = !id ? '' :
+      own(current.limits, id) ? '移除后该账号不再受限。' : '此账号尚未设置限制。';
+    controls();
+  }
+  function render(preferred, preferredProvider = providerSelect.value) {
+    const options = accountOptions();
+    renderProviders(options, preferredProvider);
+    const visible = new Map([...options].filter(([, account]) => matchesProvider(account, providerSelect.value)));
+    select.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = ''; placeholder.textContent = visible.size ? '请选择账号 / 密钥' : '当前筛选暂无可匹配的账号';
+    select.append(placeholder);
+    for (const [id, account] of [...visible].sort((a, b) => a[1].label.localeCompare(b[1].label))) {
+      const option = document.createElement('option');
+      option.value = id; option.textContent = providerLabel(account) + ' · ' + account.label; select.append(option);
+    }
+    select.value = visible.has(preferred) ? preferred : '';
+    el('defaults').textContent = '未配置账号不限制。热请求预留：' + current.reserved + '。';
+    const rows = el('overrides');
+    rows.replaceChildren();
+    const total = Object.keys(current.limits).length;
+    const entries = Object.entries(current.limits).filter(([id]) => {
+      const account = options.get(id);
+      return account ? matchesProvider(account, providerSelect.value) : !providerSelect.value || providerSelect.value === 'unmatched';
+    }).sort((a, b) => a[0].localeCompare(b[0]));
+    el('empty').textContent = !total ? '暂无已配置账号' : providerSelect.value ?
+      (entries.length ? '显示 ' + entries.length + ' / ' + total + ' 个账号' : '当前筛选暂无已配置账号（共 ' + total + ' 个）') : total + ' 个账号';
+    for (const [id, limit] of entries) {
+      const account = options.get(id);
+      const display = account || {label: id + '（当前账号列表未匹配；限制已保留）', providers: new Map(), fromFile: false};
+      const row = document.createElement('tr');
+      for (const [index, text] of [display.label, providerLabel(display), String(limit)].entries()) {
+        const cell = document.createElement('td'); cell.textContent = text;
+        if (index === 0) {
+          const provider = document.createElement('span');
+          provider.className = 'mobile-provider'; provider.textContent = '提供商：' + providerLabel(display);
+          cell.append(provider);
+        }
+        row.append(cell);
+      }
+      const action = document.createElement('td'), button = document.createElement('button');
+      button.type = 'button'; button.textContent = account ? '编辑' : '移除限制';
+      button.addEventListener('click', () => {
+        if (busy || !current) return;
+        if (account) { select.value = id; selected(); input.focus(); }
+        else run(() => save(true, id));
+      });
+      action.append(button); row.append(action); rows.append(row);
+    }
+    selected();
+  }
+  async function load() {
+    const preferredProvider = providerSelect.value;
+    current = null; files = []; connections = []; select.replaceChildren(); providerSelect.replaceChildren(); el('overrides').replaceChildren();
+    el('provider-status').textContent = '';
+    el('empty').textContent = '尚未加载。'; el('selected-hint').textContent = '';
+    el('defaults').textContent = '未配置账号不限制。';
+    status.textContent = '正在加载账号与配置……';
+    const [cfg, auth] = await Promise.all([readConfig(), request(authAPI)]);
+    if (!object(auth) || !Array.isArray(auth.files) || auth.files.some(file => !object(file)))
+      throw new Error('认证账号列表格式不正确，暂不能编辑。');
+    try {
+      const providers = await readProviderConnections();
+      connections = providers.connections; el('provider-status').textContent = providers.warning;
+    } catch (error) {
+      el('provider-status').textContent = 'AI 提供商暂不可用：' + error.message + ' 仍可编辑认证文件账号，并在下方查看或移除已有配置。';
+    }
+    current = cfg; files = auth.files; render('', preferredProvider);
+    status.textContent = await runtimeStatus(cfg);
+  }
+  async function save(reset, id = select.value) {
+    if (!current || !id) throw new Error('请先选择一个账号或密钥。');
+    const limit = Number(input.value);
+    const latest = await readConfig();
+    if (!reset && (!Number.isSafeInteger(limit) || limit <= latest.reserved))
+      throw new Error('并发上限必须是大于热请求预留 ' + latest.reserved + ' 的正整数。');
+    const limits = Object.assign(Object.create(null), latest.limits);
+    if (reset) delete limits[id]; else limits[id] = limit;
+    status.textContent = '正在保存……';
+    // PATCH is shallow in CPA: read the latest map, then replace only this
+    // configuration field. Unrelated plugin settings are never sent back.
+    try {
+      await request(configAPI, 'PATCH', {account_limits: limits});
+      current = await readConfig();
+      if (reset ? own(current.limits, id) : current.limits[id] !== limit)
+        throw new Error('保存结果未确认。');
+    } catch (_) {
+      current = null;
+      throw new Error('保存结果未确认，请刷新配置后核对，再继续操作。');
+    }
+    render(accountOptions().has(id) ? id : select.value);
+    status.textContent = '配置已保存并回读确认；' + await runtimeStatus(current) +
+      (reset ? '已移除此账号限制。' : '此账号配置上限为 ' + limit + '。');
+  }
+  providerSelect.addEventListener('change', () => {
+    if (busy || !current) return;
+    const id = select.value, draft = input.value;
+    render(id);
+    if (id && select.value === id) input.value = draft;
+  });
+  select.addEventListener('change', selected);
+  el('limit-form').addEventListener('submit', event => { event.preventDefault(); run(() => save(false)); });
+  el('reset-limit').addEventListener('click', () => run(() => save(true)));
+  el('refresh').addEventListener('click', () => run(load));
+  el('key-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (busy) return;
+    const key = el('management-key').value.trim();
+    if (!key) { status.textContent = '请输入 CPA 管理密钥。'; return; }
+    try { el('key-status').textContent = CPAAuth.save(key, el('remember-key').checked); }
+    catch (_) { status.textContent = '无法清理浏览器旧密钥，请先清除站点数据。'; return; }
+    run(load);
+  });
+  el('clear-key').addEventListener('click', () => {
+    if (busy) return;
+    try { CPAAuth.clear(); }
+    catch (_) { status.textContent = '当前浏览器无法清除管理密钥。'; return; }
+    el('management-key').value = ''; el('remember-key').checked = false; run(load);
+  });
+  el('management-key').value = readKey();
+  el('remember-key').checked = CPAAuth.remembered();
+  el('key-status').textContent = CPAAuth.warning();
+  globalThis.addEventListener('pagehide', () => {
+    el('management-key').value = ''; el('remember-key').checked = false;
+  });
+  globalThis.addEventListener('pageshow', event => {
+    if (event.persisted) globalThis.location.reload();
+  });
+  run(load);
+})();
+</script>
+</body>
+</html>

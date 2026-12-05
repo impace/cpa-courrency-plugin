@@ -1,225 +1,267 @@
-# CPA Account Concurrency Plugin
+# CPA 指定账号并发控制（impace Fork）
 
-A native CLIProxyAPI plugin that provides cache-aware, per-account hard in-flight
-concurrency admission for CPA Pro accounts.
+本插件在一个 CPA / CLIProxyAPI 进程内，限制**明确配置的认证账号**的在途请求数。
+使用原生动态库 ABI，不连接 Redis，不修改认证文件，不推断套餐实际额度。
 
-The plugin uses the official CLIProxyAPI dynamic-library plugin ABI and request
-lifecycle hooks. It limits upstream calls per selected CPA account, returns
-structured local capacity errors before provider I/O, and provides an
-authenticated Management Center view of account usage.
+- Plugin ID: `cpa-account-concurrency-impace`
+- Target release: `v0.1.10`（源码开发中，尚未发布）
+- 作者：impace；仓库：[impace/cpa-courrency-plugin](https://github.com/impace/cpa-courrency-plugin)
+- 目标平台：Linux amd64/arm64、macOS amd64/arm64、Windows amd64。
 
-## Features
+## 当前生效规则
 
-- Per-account hard in-flight concurrency limits.
-- Local authority for a single CPA process.
-- Optional Redis authority for multiple CPA processes sharing the same account
-  pool.
-- Cache-aware warm/general capacity handling.
-- Stable selected-auth identity and failover-safe lease lifecycle.
-- Bounded admission wait; no unbounded internal request queue.
-- Fail-closed behavior when the configured authority is unavailable or a lease
-  cannot be renewed safely.
-- Authenticated Management Center usage view with explicit unavailable-auth
-  filtering.
-- An **All available accounts** summary calculated only from displayed rows.
-- No credential JSON, provider token, password, authority key, or Management key
-  is returned by the plugin API or rendered in the usage table.
+| 配置情况 | 行为 |
+| --- | --- |
+| 账号列入 `account_limits` | 按该账号的正整数上限限制，各账号分别计数。 |
+| 未列入的账号，包括新导入账号 | 不受本插件的账号并发限制，不创建租约，不展示其用量。 |
+| 省略、空对象、YAML 空值或 `null` | 所有账号均不受本插件的账号并发限制；调度器交回 CPA。 |
+| 删除一个账号的配置项 | 后续新尝试不再限制该账号；已有租约按生命周期正常释放。 |
+| 旧 `max_concurrency` | 兼容读取但不再生效，不提供全局兜底，也不再显示为配置字段。 |
 
-## Compatibility
+这套名单规则适用于 CPA 返回的认证运行时 ID，不会自动对所有 Codex 账号生效。
+本插件不会移除供应商、CPA 或其他插件原有的限制。
+宿主的 `admission-enforcing` 加载/调用失败保护仍由 CPA 决定；它与账号容量规则不同。
 
-- Host: CLIProxyAPI/CPA with the native plugin ABI and request-lifecycle support.
-- Plugin ID: `cpa-account-concurrency`.
-- Current release: `v0.1.8`.
-- Published binary targets: **Linux amd64/arm64, macOS amd64/arm64, Windows amd64**.
+### 账号选择规则
 
-Release archives use the platform-native dynamic library name: `.so` on Linux,
-`.dylib` on macOS, and `.dll` on Windows.
+- 先保留 CPA 提供的最高优先级候选组。该组包含已限流和未限流账号时，排除已满账号，
+  再按本次已确认的轮询模式在可接请求的同级账号之间轮转；不跨优先级打散或擅自降级。
+  未限流账号的真实占用未知，不再以固定零占用与受限账号比较；`warm_reserved_slots: 0` 时，
+  受限账号在 `0/5` 或 `1/5` 等未满状态都可以获得轮次。预占失败发生容量竞态时继续尝试其他候选。
+- 同一候选集合共享轮转位置，不因宿主调整名单顺序、账号临时满额或其他候选池的请求而重置。
+  轮转状态只存内存，最多保留 1,024 个候选池，超出时淘汰最久未用的记录。
+  配置重载和进程退出清空轮转历史；这不提前释放已有并发租约。
+- 全部候选均已限流时保留原有最小占用排序；全部未限流时交还 CPA。
+  严格亲和、显式绑定及已验证的缓存绑定继续优先执行原有规则。
 
-## Configuration
+轮转只适用于 CPA 交给插件的候选，不保证固定流量比例、供应商可用性或把每个账号填满到上限。
+此修复不新增模型请求路径的文件、网络 I/O 或外部依赖；混合池增加有界轮转缓存及内存锁开销。
 
-Enable the global plugin system and configure the plugin in the normal
-CLIProxyAPI configuration:
+## 配置示例
 
 ```yaml
 plugins:
   enabled: true
   dir: plugins
   configs:
-    cpa-account-concurrency:
+    cpa-account-concurrency-impace:
       enabled: true
       admission-enforcing: true
       priority: 100
-      max_concurrency: 2
-      warm_reserved_slots: 0 # 0 selects the recommended formula
+      account_limits:
+        "runtime-auth-id-A": 1
+        "runtime-auth-id-B": 6
+      warm_reserved_slots: 0
       wait_timeout: 50ms
       authority: local
-      redis_prefix: cpa:concurrency
-      # Required when authority is redis:
-      # redis_addr: 127.0.0.1:6379
-      # redis_password: example-value
-      # redis_db: 0
 ```
 
-`max_concurrency` must be at least one. For a hard limit `C`, the recommended
-warm reservation is `W=0` for `C<=1`; otherwise it is
-`min(C-1, max(1, ceil(0.20*C)))`. General capacity is `G=C-W`.
+上述数值仅为示例。上限必须为正整数，且大于 `warm_reserved_slots`；单项的 0 不表示不限流。
+配置加载会拒绝 `1.9`、`1.0` 等浮点数以及字符串上限，不会静默截断。
+同一插件实例内，无效重配不会替换已应用的名单；宿主整体重载结果仍需通过运行配置接口核对。
+要取消该账号限制，请删除该项。ID 去除两端空白、区分大小写；不做文件名、邮箱、套餐或正则匹配。
+列表优先使用宿主的运行时 `id`，仅在缺失时回退到 `name`，不使用 `auth_index`。
+停用账号可预先配置；暂时不在认证列表中的配置项也会保留。
 
-Set `authority: local` for one CPA process. Use `authority: redis` only when
-all participating CPA processes point at the same Redis authority and use a
-consistent `redis_prefix`. Keep Redis credentials in the service secret
-configuration; never commit them to this repository.
+`warm_reserved_slots: 0` 表示冷热请求共同使用账号全部名额。
+非零值只为执行中的热请求预留容量，不在两轮对话之间空占槽位。
+`wait_timeout` 默认 `50ms`；本地模型请求路径仅访问内存，不逐请求读写文件或打印错误日志。
+名单在配置加载时归一化，请求按 ID 做预期 O(1) 查询，无新增外部服务或逐请求 I/O。
 
-`admission-enforcing: true` is intentional. It makes plugin loading,
-registration, incompatible host schemas, callback failures, and authority
-failures terminate the request with the typed local 503 error instead of
-silently bypassing the configured hard limit.
+## 临时调度诊断（排查少分流）
 
-## Admission and failover behavior
+在“并发用量”页展开“临时调度诊断”，选择已设置上限的目标账号，点击“开始诊断（5分钟）”。
+保持原有上限正常使用，复现后点击“停止诊断”和“导出诊断”，得到
+`cpa-scheduler-diagnostics.json`；无需开启 CPA 文件日志。默认关闭、最多记录 5 分钟，
+使用有界内存环形缓冲区保留最近 256 条调度/后置准入记录，超过后覆盖最旧记录并显示覆盖数。
+每条最多列出 32 个候选；即使目标超出截断范围，仍单独保留目标观察结果。
+整个会话的目标在池/不在池/插件选中次数单独累计，不因明细覆盖而重置。
 
-The plugin acquires a lease only after CPA supplies the selected auth ID.
-Repeated post-auth callbacks for the same request are idempotent. When CPA
-retries or fails over to another account, the previous lease is released before
-the new lease is acquired, so leases do not stack across accounts.
+导出区分真实的 `observed_in_flight` 与用于占用排序的 `ranking_in_flight`：
+未限流账号的真实占用为 `null`。修复后的混合池采用 `mixed_round_robin`，
+不再使用占用排名，`ranking_in_flight` 为 `null`，并记录匿名的 `round_robin_start_ref`。
+`scheduler_policy: priority_aware_mixed_round_robin_v1` 可用于辨认新版；全部已限流池仍记录占用排序分数。
+新版同时记录 `host_priority`、`host_priority_eligible` 和 `highest_host_priority`，
+区分“宿主提供了该账号但优先级较低”与“不在名单”或“并发已满”。
+后置准入的 `selected_limit`、`admission_path` 区分未限流旁路、预占交接、
+直接占槽和重复回调；`previous_lease_present` 只表示新调度时发现上一租约，不单独证明重试异常。
+观察复用调度已读取的快照，不额外查询容量或宿主元数据；请求路径不新增文件或网络 I/O。
+开启会增加哈希、内存分配和内存锁开销，应仅短时采集，不宣称零开销。
+记录仅包含本轮随机加盐的匿名账号/请求编号、上限、预留、候选顺序、已观察的占用、
+亲和类型、选择结果及固定错误码，不保留真实账号 ID、管理密钥、上游密钥、正文或任意错误文本。
+配置重载会停止会话并保留记录；停止后可导出，清空、开始新一轮或进程退出后旧记录丢失。
+关闭浏览器页面只停止页面请求，进程中的诊断仍会在 5 分钟截止；需要提前结束请点“停止诊断”。
 
-`request.complete` releases the final lease for successful requests, provider
-failures, stream termination, cancellation, timeout, client disconnect,
-rejection, and plugin errors. Admission waits at most `wait_timeout`.
+诊断功能长期保留，默认关闭，可按需反复启用；本次按已确认的轮询模式修正混合池对未知占用的偏置。
+早期报告未记录宿主优先级，不能单凭“候选存在但未选中”判定应当跨优先级分流。
+候选名单由 CPA 决定；目标不在名单时，这份诊断只能证明未进入本插件的候选池，
+不能独自区分宿主优先级、模型筛选、冷却或其他插件。多 CPA 进程之间的诊断互不共享。
 
-A local capacity rejection is returned before executor/provider I/O:
+## 管理页面与动态修改
 
-```http
-HTTP/1.1 503 Service Unavailable
-Retry-After: 1
-Content-Type: application/json
-```
-
-```json
-{
-  "error": {
-    "type": "account_concurrency_limit",
-    "code": "account_concurrency_limit",
-    "message": "account concurrency limit reached",
-    "retryable": true
-  }
-}
-```
-
-Authority failures use the separate
-`account_concurrency_authority_unavailable` code. They are not provider 429
-responses and should not be treated as provider health or breaker failures.
-
-Redis leases use bounded expiry and heartbeat renewal. Uncertain authority
-operations fail closed; the plugin does not assume that a lost lease was safely
-released.
-
-## Management observability
-
-The usage view reads the authenticated CPA route:
+CPA 左侧插件菜单只提供“账号并发控制”一个入口，默认打开用量页；
+“并发用量”和“账号并发配置”通过页内导航切换，配置页不再单独注册左侧菜单。
+两个页面的原有资源地址保留，字段说明使用中文。
+账号名单统一通过“账号并发配置”管理。当前锁定的 CPA 字段接口没有只读属性，
+因此插件不再声明通用设置页中的 `account_limits` 输入字段；已有宿主配置仍正常读取。
+这不会禁止管理员直接修改宿主配置文件或调用 CPA 配置接口。
 
 ```text
-/v0/management/plugins/cpa-account-concurrency/usage
+/v0/resource/plugins/cpa-account-concurrency-impace/ui
+/v0/resource/plugins/cpa-account-concurrency-impace/account-limits
 ```
 
-It uses CPA's stock `host.auth.list` callback as the account index and filters an
-entry only when explicit metadata marks it disabled, unavailable,
-unauthorized, authentication-failed, or inside a future retry window. Account
-names and filenames are not used as availability heuristics, so an available
-account whose name contains `401` remains visible.
+下拉选择认证文件或 AI 提供商连接下的密钥，填写上限并点击“保存上限”；点击“移除限制”删除该项。
+未配置账号的输入框为空，避免把示例数字误认为已经生效的默认限制。
+“AI 提供商”筛选对应宿主 `management.html#/ai-providers` 中的**连接**，例如同为 Codex 的
+两个自定义连接会分别列出，而不是按认证文件的 `provider` / `type` 字段分组。
+配置页读取宿主提供商配置，并用配置中的 `auth_index`（兼容 `auth-index`）关联只读
+`host.auth.models` 返回的真实运行时账号 ID。同一连接有多个密钥时，各密钥分别配置上限；
+不把连接名、密钥序号或 `auth_index` 当成 `account_limits` 的键，也不推测认证 ID。
+认证文件另列为“认证文件”，暂不能关联的已有配置列为“未关联 AI 提供商”并继续保留。
+索引缺失或不唯一时显示提示，不允许在该连接下选择一个猜测的账号。
+提供商索引需要宿主支持 `host.auth.models`（本次按 CPA 8.1.0 接口实现）；不支持或读取失败时，
+页面明确提示，认证文件及已有账号配置仍可编辑。兼容 v8 分组配置和旧版提供商列表读取接口。
+宿主配置响应可能包含上游密钥及自定义请求头；页面读取后只保留连接名、账号 ID、索引关联结果
+和停用标记，不展示、记录或存储上游密钥、请求头或 URL。新插件管理接口仅返回运行时身份字段。
+筛选只影响展示和选择，保存仅更新 `account_limits`，不会创建连接共享上限或移除被筛掉账号的配置。
+桌面表格使用独立提供商列，手机窄屏在账号名下显示提供商。
+用量页以**运行中已生效的 `account_limits`** 为展示清单，包含认证文件及 AI 提供商密钥；
+每个账号读取本插件实际本地占用，空闲时仍显示 `0 / 上限`。未配置账号不加入表格或汇总。
+`host.auth.list` 和 `host.auth.models` 只补充账号名称、运行时身份及可用状态，不再决定一行是否显示。
+停用、暂不可用及未匹配的已配置账号保留本地计数并明确标注；运行时索引没有提供可用状态时，
+显示“可用状态未核实”，不会将其宣称为可用。总上限为已配置上限合计，不代表当前可用容量。
+两页共享同一套提供商连接关联规则。用量页的连接名仅保存在当前页面内存中，身份变化、
+手动刷新或缓存满 60 秒时重新读取，不随每次计数轮询重复读取完整宿主配置。
+名称或状态读取失败仍保留本地计数并提示；计数服务本身不可用时显示 `--`，不伪装成零占用。
+限流仍使用 `account_limits` 中的真实运行时账号 ID，不依赖页面名称或筛选。
 
-The view displays idle available accounts as `0 / limit` and `0 / reserved`.
-The table remains:
+配置页使用 CPA 已有的认证列表及配置接口，保存前读取最新名单，仅 PATCH `account_limits`。
+上方账号选择仅列出当前账号；已配置但当前列表未匹配的 ID 只保留在下方列表，并提供“移除限制”。
+更换 API Key 可能改变运行时认证 ID，原限制不会自动转移，需为新账号重新设置。
+暂时未列出的账号不会被自动删除限制；恢复匹配后仍可选择并编辑原上限。
+配置接口中的插件 ID 从当前资源页面路径读取，兼容仍保留旧动态库文件名的加载方式；
+例如旧页面路径中的 `cpa-account-concurrency` 会读取同 ID 的宿主配置，不再误读新 ID 导致 404。
+同时保留反向代理的路径前缀。此兼容不会自动改名或迁移配置；正式切换 ID 仍按下文升级步骤操作。
+404 错误会区分插件配置与认证账号列表，便于核对加载状态和宿主版本。
+保存后回读，再查询插件的 `runtime-config` 接口对比运行中名单、热预留和启用状态。
+“已保存”与“运行中配置已核对一致”分别显示；宿主重载尚未完成或失败时，提示稍后刷新核对。
+这是查询时点的确认，不保证之后没有其他管理员修改；宿主浅合并 API 没有提供多管理员 CAS。
 
-- `Account`
-- `Total (in-flight / limit)`
-- `Warm reserved (in-flight / reserved)`
+运行时可随时修改配置，由 CPA 持久化并触发异步插件重载。修改不会清空已存在的占用；
+调低上限不会中断已准入的请求，会阻止超过新上限的新准入。
+仅修改配置或复制 DLL，并不保证宿主已经成功重载。
 
-The **All available accounts** summary sums only the rows shown in that table.
-Filtered or unavailable accounts do not contribute to the totals.
+用量页在上轮读取结束后等待 5 秒再刷新；计数和可选连接名读取共用 10 秒超时，不重叠轮询。
+认证失败暂停自动刷新；离开用量页会中止旧请求，并禁止旧响应重新绘制数据。
+离开任一页面时清除该页面内存中的密钥，配置页同时清空密钥输入框；按用户选择保存的浏览器存储不受影响。
+从浏览器历史缓存恢复任一页面时重新加载，重新读取认证存储，避免继续使用已清除或替换的密钥。
+账号配置页按需加载、手动保存，不后台轮询配置。
 
-The UI asks for the CPA Management key in its Settings area and stores it only
-in browser-local storage scoped to the current origin. The plugin does not
-request or store auth JSON, provider tokens, passwords, or the Management key.
+## 管理密钥与页面样式
 
-## Install the published release
+管理认证只在“账号并发配置”页提供输入、保存及清除操作；用量页仅在缺少认证或认证失败时提供设置链接。
+默认将密钥保存到当前标签页的 `sessionStorage`，刷新或同标签页切换两个页面仍可使用。
+通常关闭标签页即清除，但浏览器恢复会话时可能恢复。
+只有主动勾选“在此浏览器长期记住”才写入 `localStorage`；改回不记住会移除长期副本。
+存储不可用时回退到本页面内存。旧 ID 下的浏览器密钥副本会清理，升级后首次需要重新输入。
 
-Download the assets from the public GitHub Release:
+密钥通过 `X-Management-Key` 发给当前 CPA，不放进网址、不输出到日志。
+清除操作只移除浏览器副本，不撤销 CPA 服务端密钥。
+两种 Web Storage 都能被同源脚本读取，不是对抗脚本注入的加密保险箱。
 
-<https://github.com/tsunheimat/cpa-courrency-plugin/releases/tag/v0.1.8>
+认证设计参考本地 `cpa-usage-keeper`：它有独立后端，普通登录使用服务端会话和
+HttpOnly Cookie，嵌入场景使用 Cookie 并提供标签页令牌兜底。本插件直接调用 CPA 管理接口，
+其令牌不能代替 CPA 管理密钥；因此本次采用显式的存储选择，没有新增独立认证转接服务。
+相关实现：`internal/api/auth.go`、`internal/auth/session.go`、`web/src/lib/api.ts`。
+安全背景见 [OWASP Web Storage 说明](https://cheatsheetseries.owasp.org/cheatsheets/HTML5_Security_Cheat_Sheet.html)。
 
-The release contains all CPA Plugin Store required targets:
+页面样式改为参考本地 `cpa-usage-keeper` 的截图及主题、按钮、输入框和页面容器源码：
+采用纯白／深色主题、胶囊导航和控件、圆角面板与紧凑表格。移除英文眉题、装饰徽标、
+规则侧栏及重复认证提示；密钥存储说明默认折叠。样式内保留参考项目的 MIT 许可说明。
+继续共用静态嵌入样式，不引入 React、构建依赖或 CDN。CPA 通用设置页的样式仍由宿主负责。
+已在本地浏览器检查桌面浅色、窄屏深色布局；320px 和 390px 配置页宽度下页面、表格不溢出，
+390px 用量页的账号和两项计数可直接看全。
+使用重建 DLL 的嵌入页面和宿主接口替身验证旧 ID 下的刷新、保存、认证清除及历史返回；
+这不代替真实 CPA 内的页面与升级验收。
 
-```text
-cpa-account-concurrency_0.1.8_linux_amd64.zip
-cpa-account-concurrency_0.1.8_linux_arm64.zip
-cpa-account-concurrency_0.1.8_darwin_amd64.zip
-cpa-account-concurrency_0.1.8_darwin_arm64.zip
-cpa-account-concurrency_0.1.8_windows_amd64.zip
-checksums.txt
+## 从旧 ID 升级
+
+本次由 `cpa-account-concurrency` 改为 `cpa-account-concurrency-impace`，
+配置节点、管理路由、动态库名称、注册及发布包名称同步变更。不会自动修改正在运行的 CPA。
+
+1. 停止 CPA，确认实际配置文件。有 `-config` 时使用指定文件；普通本地启动未指定时是
+   **启动工作目录**的 `config.yaml`，不能一概按 EXE 或插件目录查找。
+2. 备份配置，将 `plugins.configs.cpa-account-concurrency` 节点改名为新 ID，保留其内容。
+   有 Go 开发环境时也可运行下列工具；工具会先写备份，遇到新旧 ID 同时存在则拒绝覆盖：
+
+   ```sh
+   go run ./cmd/migrate-config -config /path/to/config.yaml -check
+   go run ./cmd/migrate-config -config /path/to/config.yaml
+   ```
+
+3. 从扫描目录移走旧插件动态库，换成新 ID 的库；不要同时加载新旧两份。按 CPA 正常流程启动。
+4. 打开新路由，重新输入管理密钥并核对运行中配置。已有 `account_limits` 原样保留，
+   但旧全局 `max_concurrency` 不会转换成全账号名单；没有名单时就是不限制。
+
+配置在宿主文件中，不在 DLL、插件目录或影子副本中。
+仅复制新 DLL 不会替你迁移旧 ID；不要通过卸载插件来做配置迁移，宿主卸载可能删除原配置。
+迁移工具会重排 YAML 缩进，保留注释及其他字段；回滚时停止 CPA，恢复备份和旧动态库。
+仅支持单个 YAML 文档；遇到额外文档（包括空文档）或后续内容解析失败，检查和迁移都会拒绝，原文件不变。
+根节点、`plugins` 或 `plugins.configs` 存在 YAML 合并继承（`<<`）或别名路径时，
+检查和迁移都会拒绝，并提示先展开相关配置，避免覆盖继承的新 ID 或漏迁移旧 ID。
+无关节点中的合并继承仍保留。
+Unix 下备份及替换文件会保留原配置的 UID、GID 和权限位（含 setuid、setgid、sticky），
+先保留属主、属组，再设置并回读权限；无法保留则停止替换。请使用有相应权限的账号运行。
+认证运行时 ID 如被宿主升级改变，仍需核对名单是否匹配。
+
+## 请求生命周期与内存
+
+前置回调写入宿主执行 RequestID，调度器对已配置账号原子预占，
+后置回调只领取同一执行、同一选中账号、同一请求类型且未过期的预占。
+内部关联头 `X-Cpa-Concurrency-Request-Id` 在供应商调用前清除。
+混合候选中未配置账号无需预占；在宿主最高优先级组内，受限和未受限账号按混合池轮询，跳过满额账号。
+全部候选都已配置限制时仍按本地占用排序，同分保持候选顺序。
+候选池完全未配置时交还 CPA 的原调度策略，不强制选择第一账号。
+严格亲和仍遵守宿主指定账号，不因其他账号空闲而切走。
+
+独立维护协程每 250ms 检查未交接预占的 5 秒 TTL；无需后续请求触发。
+它不超时释放已经交给执行中请求/流的租约；正常完成、取消、错误、断连均依赖宿主完成回调释放。
+移除账号限制、清空名单或停用插件时，已有有效预占仍按原类型交接为执行租约，保留到完成。
+这些配置变化不会为新的旁路请求创建租约；新调度尝试仍会释放已结束的前一次尝试占用。
+同一执行的新调度尝试先释放前一次占用；同一活动尝试的重复后置回调保持幂等。
+宿主必须保持一个执行先前置回调、再后置回调，并在结束后发送完成回调。
+
+**本次补充：**只有前置回调可创建生命周期。完成后等最后一个持有该记录的回调退出即回收；
+未知完成回调不创建记录，迟到的已配置账号后置回调不能重建租约。
+因此已经完成的大量请求或错误不再占据十分钟的历史容量。
+未完成且无活动租约的空闲记录仍用十分钟 TTL、每批最多 1,024 条维护；
+活动租约和正在使用的记录不会被清理。65,536 上限现在保护尚未回收的生命周期，
+满时返回可重试的 `503 account_concurrency_state_limit`，已有请求仍可完成。
+
+容量耗尽返回 `503 account_concurrency_limit` 和 `Retry-After: 1`；
+计数或生命周期不可用返回独立错误，不是供应商 429。
+
+只在当前 CPA 进程内有效，不提供多进程共享计数。
+本插件当前兼容实现用执行 RequestID 关联回调，未使用独立 attempt ID：同执行内重试依赖宿主串行调度，不保证任意回放前置回调、
+复用执行 RequestID 或同账号跨尝试回调乱序均可识别。
+不能为掩盖漏掉完成回调而超时释放活动流，否则可能放行超限请求。
+
+## 验证与发布
+
+```sh
+go test ./...
+go test -race ./...
+go vet ./...
+node --test scripts/account-limits-ui.test.cjs scripts/management-ui.test.cjs
+python3 scripts/verify-local-abi.py /absolute/path/to/cpa-account-concurrency-impace.so
 ```
 
-Verify the archive before installation:
+Windows 可用 `py -3 scripts/verify-local-abi.py dist/verification/cpa-account-concurrency-impace.dll`。
+页面回归使用 Node 内置运行时、DOM/API 替身，不代表真实浏览器或 CPA 联调。
+迁移单元测试验证保留其他配置、拒绝冲突和多文档、重复执行及 Unix 文件属性；
+在 root 环境还会降权验证属主无法保留时拒绝替换。所有文件均为临时样本，不改动用户实际 CPA 配置。
 
-```bash
-sha256sum --check checksums.txt
-unzip -t cpa-account-concurrency_0.1.8_linux_amd64.zip
-```
-
-Each archive contains exactly one root-level dynamic library named for its
-platform: `cpa-account-concurrency.so`, `cpa-account-concurrency.dylib`, or
-`cpa-account-concurrency.dll`.
-
-For manual installation, place the versioned library under the CLIProxyAPI
-plugin directory for the target platform:
-
-```text
-plugins/linux/amd64/cpa-account-concurrency-v0.1.8.so
-```
-
-Restart or reload CLIProxyAPI according to its normal plugin lifecycle after
-installation. The official CLIProxyAPI plugin store can install the same
-release after the registry entry is accepted.
-
-## Build and release provenance
-
-The CLIProxyAPI SDK is a public, versioned module dependency pinned in
-`go.mod`, with its checksums committed in `go.sum`. The project does not use a
-local SDK checkout or a `replace` directive.
-
-To run the same checks and a native target build used by release `v0.1.8`:
-
-```bash
-go mod tidy
-git diff --exit-code -- go.mod go.sum
-GOOS=linux GOARCH=amd64 scripts/build-release.sh 0.1.8
-(cd dist && sha256sum --check checksums.txt)
-```
-
-The tag-triggered GitHub Actions workflow performs these checks from a clean
-checkout, builds the five required native CGO targets on matching GitHub-hosted
-runners, packages one root-level dynamic library per ZIP, generates one combined
-`checksums.txt`, uploads the result as workflow evidence, and publishes the
-assets to the matching GitHub Release. See [`RELEASE.md`](RELEASE.md) for the complete
-process. The plugin does not require a CLIProxyAPI source modification.
-
-## Official plugin store
-
-This repository is prepared for submission to the official CLIProxyAPI plugin
-registry:
-
-<https://github.com/router-for-me/CLIProxyAPI-Plugins-Store>
-
-The official store maintains registry metadata only. Plugin binaries,
-`checksums.txt`, and release notes remain in this repository. Store inclusion is
-controlled by the upstream registry review and should not be assumed until the
-corresponding registry pull request is merged.
-
-## Security and trust
-
-Native plugins run in-process with CLIProxyAPI and must be treated as trusted
-code. Review the source and release checksum before installation. Do not commit
-provider credentials, Redis passwords, Management keys, cookies, or API tokens
-to this repository or to a release asset.
-
-## License
-
-MIT. See the repository license notice for the applicable terms.
+原生构建、校验和、五平台发布流程见 [RELEASE.md](RELEASE.md)，
+相对于 `f24020f` 的调整、补充原因和验证边界见 [中文变更记录](CHANGELOG.md)。
+当前没有发布、部署或自动修改真实 CPA 配置。
