@@ -16,6 +16,7 @@ const runtimeAccountsAPI = '/v0/management/plugins/cpa-account-concurrency-impac
 const providersAPI = '/v8/management/config';
 const authAPI = '/v0/management/auth-files';
 const storageKey = 'cpa-account-concurrency-impace.management-key';
+const addressKey = 'cpa-account-concurrency-impace.management-address';
 
 class Element {
   constructor(tag = '') { this.tag = tag; this.children = []; this.listeners = {}; this._value = ''; this.disabled = false; this.textContent = ''; }
@@ -32,14 +33,16 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 async function editor(options = {}) {
   const elements = Object.fromEntries([...html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)].map(match => [match[2], new Element(match[1])]));
   const storage = new Map(options.noKey ? [] : [[storageKey, 'test-management-key']]);
+  if (!options.noKey && options.apiBase) storage.set(addressKey, options.apiBase);
   const persistent = new Map();
   const server = {config: structuredClone(options.config || {}), files: options.files || [{id: 'runtime-A', name: '显示文件名.json'}],
     runtimeAccounts: structuredClone(options.runtimeAccounts || []), providers: structuredClone(options.providers || {'api-keys': {}})};
   const prefix = options.prefix || '';
+  const apiBase = options.apiBase || prefix;
   const pluginID = options.pluginID || 'cpa-account-concurrency-impace';
-  const configPath = prefix + '/v0/management/plugins/' + pluginID + '/config';
-  const runtimePath = prefix + runtimeAPI, authPath = prefix + authAPI;
-  const runtimeAccountsPath = prefix + runtimeAccountsAPI, providersPath = prefix + providersAPI;
+  const configPath = apiBase + '/v0/management/plugins/' + pluginID + '/config';
+  const runtimePath = apiBase + runtimeAPI, authPath = apiBase + authAPI;
+  const runtimeAccountsPath = apiBase + runtimeAccountsAPI, providersPath = apiBase + providersAPI;
   const calls = [], pageEvents = new Map();
   let reloaded = false;
   const fetch = async (path, init) => {
@@ -49,7 +52,7 @@ async function editor(options = {}) {
     assert.equal(init.redirect, 'error');
     assert.ok(!path.includes('test-management-key'));
     const legacy = options.legacyResponses || {};
-    if (![configPath, runtimePath, authPath, runtimeAccountsPath, providersPath, ...Object.keys(legacy).map(path => prefix + path)].includes(path)) return {status: 404, ok: false};
+    if (![configPath, runtimePath, authPath, runtimeAccountsPath, providersPath, ...Object.keys(legacy).map(path => apiBase + path)].includes(path)) return {status: 404, ok: false};
     if (options.failPath === path) return {status: options.failStatus || 401, ok: false};
     if (init.method === 'PATCH') {
       assert.equal(path, configPath);
@@ -61,7 +64,7 @@ async function editor(options = {}) {
     const runtime = {plugin_id: 'cpa-account-concurrency-impace', ready: true, enabled: server.config.enabled !== false,
       warm_reserved_slots: server.config.warm_reserved_slots ?? 0, account_limits: options.runtimeStale ? {} : server.config.account_limits};
     const payload = path === configPath ? server.config : path === runtimePath ? runtime : path === authPath ? {files: server.files} :
-      path === runtimeAccountsPath ? {accounts: server.runtimeAccounts} : path === providersPath ? server.providers : legacy[path.slice(prefix.length)];
+      path === runtimeAccountsPath ? {accounts: server.runtimeAccounts} : path === providersPath ? server.providers : legacy[path.slice(apiBase.length)];
     return {status: 200, ok: true, json: async () => structuredClone(payload)};
   };
   vm.runInNewContext(source, {
@@ -70,11 +73,11 @@ async function editor(options = {}) {
     document: {getElementById: id => elements[id], createElement: tag => new Element(tag)},
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
     localStorage: {getItem: key => persistent.get(key), setItem: (key, value) => persistent.set(key, value), removeItem: key => persistent.delete(key)},
-    fetch, AbortSignal,
+    fetch, AbortSignal, URL,
   });
   await settle();
   return {
-    elements, server, calls, storage,
+    elements, server, calls, storage, persistent,
     get reloaded() { return reloaded; },
     async pageEvent(name, event = {}) { for (const handler of pageEvents.get(name) || []) handler(event); await settle(); },
     async event(id, name = 'click') { elements[id].listeners[name]({preventDefault() {}}); await settle(); },
@@ -128,6 +131,56 @@ test('configuration reads and writes follow the host resource ID and reverse pro
       assert.match(app.elements.status.textContent, /运行中配置已核对一致/);
     }
   }
+});
+
+test('connecting from CPAMP directs all reads, saves and refreshes to the entered CPA address', async () => {
+  const apiBase = 'http://cpa.example:8317/cpa';
+  const app = await editor({noKey: true, apiBase, prefix: '/cpamp', pluginID: 'cpa-account-concurrency'});
+  assert.equal(app.calls.length, 0);
+  app.elements['management-address'].value = apiBase + '/v0/management/';
+  app.elements['management-key'].value = 'test-management-key';
+  app.elements['remember-key'].checked = true;
+  await app.event('key-form', 'submit');
+  assert.equal(app.elements.editor.disabled, false);
+  assert.equal(app.elements['management-address'].value, apiBase);
+  assert.equal(app.persistent.get(addressKey), apiBase);
+  assert.equal(app.persistent.get(storageKey), 'test-management-key');
+  assert.equal(app.storage.size, 0);
+  for (const path of [authAPI, runtimeAPI, runtimeAccountsAPI, providersAPI])
+    assert.ok(app.calls.some(call => call.path === apiBase + path));
+  await app.choose('runtime-A');
+  app.elements.limit.value = '6';
+  await app.event('limit-form', 'submit');
+  const write = app.calls.find(call => call.method === 'PATCH');
+  assert.equal(write.path, apiBase + '/v0/management/plugins/cpa-account-concurrency/config');
+  assert.deepEqual(JSON.parse(write.body), {account_limits: {'runtime-A': 6}});
+  await app.event('refresh');
+  assert.match(app.elements.status.textContent, /运行中配置已核对一致/);
+  assert.ok(app.calls.every(call => call.path.startsWith(apiBase + '/')));
+  const count = app.calls.length;
+  await app.event('clear-key');
+  assert.equal(app.calls.length, count);
+  assert.equal(app.persistent.size, 0);
+  assert.equal(app.elements['management-address'].value, '');
+  assert.equal(app.elements.editor.disabled, true);
+});
+
+test('a stored CPA address is restored and invalid address edits never send credentials or replace it', async () => {
+  const apiBase = 'https://cpa.example:8443/proxy';
+  const app = await editor({apiBase, prefix: '/cpamp'});
+  assert.equal(app.elements['management-address'].value, apiBase);
+  assert.equal(app.elements.editor.disabled, false);
+  const count = app.calls.length;
+  for (const address of ['cpa.example:8317', '//cpa.example:8317', 'file:///tmp/config', 'http://user:pass@cpa.example']) {
+    app.elements['management-address'].value = address;
+    await app.event('key-form', 'submit');
+    assert.match(app.elements.status.textContent, /CPA 服务地址必须/);
+    assert.equal(app.calls.length, count);
+    assert.equal(app.storage.get(addressKey), apiBase);
+    assert.equal(app.storage.get(storageKey), 'test-management-key');
+  }
+  await app.event('refresh');
+  assert.ok(app.calls.every(call => call.path.startsWith(apiBase + '/')));
 });
 
 test('404 identifies the failed endpoint and keeps editing disabled', async () => {

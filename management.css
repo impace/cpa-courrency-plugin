@@ -95,7 +95,7 @@ h3 { font-size: 13px; font-weight: 600; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 20px 22px 16px; }
 .section-description { margin-top: 6px; color: var(--muted); font-size: 12px; }
 .settings { padding-bottom: 18px; }
-.key-form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: end; gap: 16px; padding: 0 22px; }
+.key-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto; align-items: end; gap: 16px; padding: 0 22px; }
 .key-form .remember-key { flex-direction: row; align-items: center; align-self: end; gap: 8px; min-height: 38px; font-weight: 400; white-space: nowrap; }
 .remember-key input { width: 14px; height: 14px; padding: 0; accent-color: var(--accent); }
 .form-actions { display: flex; align-items: center; align-self: end; gap: 8px; min-height: 38px; }
@@ -147,7 +147,7 @@ td button { min-height: 30px; padding: 5px 13px; }
 .diagnostics-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 760px) {
   .key-form { grid-template-columns: minmax(0, 1fr) auto; gap: 12px; }
-  .key-form > label:first-child { grid-column: 1 / -1; }
+  .key-form > label:not(.remember-key) { grid-column: 1 / -1; }
   .form-grid { grid-template-columns: minmax(0, 1fr) 120px; gap: 12px; }
   .form-grid > .form-actions { grid-column: 1 / -1; }
   .nav-actions > .hint { display: none; }

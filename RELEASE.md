@@ -11,6 +11,12 @@ published checksums; no local SDK checkout or module replacement is used.
 Linux amd64 动态库和 Windows amd64 DLL 构建及两平台原生 ABI 加载验证；
 这些结果不代表真实 CPA 链路已验证。完整五平台发布打包和其余平台仍待补齐。
 
+2026-12-05 CPAMP 独立端口修复为管理页面增加可保存的 CPA 服务地址，
+覆盖账号配置、用量、提供商和诊断请求。本轮通过 52 项 Node 页面逻辑测试、
+Go 全量测试、竞态检测、vet，并构建 Linux amd64 插件、执行八组原生 ABI 检查。
+Chrome 使用本地双端口替身验证连接、配置保存回读、用量、诊断及刷新恢复，
+未修改或部署真实 CPA / CPAMP 服务，也未重建其他平台。
+
 2026-12-05 第二轮复核后的最终检查：补齐用量索引、保留 Unix 特殊权限位，
 并修正配置页历史恢复时的认证副本。当前源码重新通过 Go 全量测试、竞态检测、vet、
 模块校验、46 项 Node 页面逻辑测试、Linux amd64 动态库构建及八组原生 ABI 检查。

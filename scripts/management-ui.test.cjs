@@ -10,6 +10,7 @@ const source = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('/* CPA_MAN
   .replace('/* CPA_MANAGEMENT_PROVIDERS */', readFileSync(join(__dirname, '..', 'management_providers.js'), 'utf8'))
   .replace('/* CPA_MANAGEMENT_DIAGNOSTICS */', readFileSync(join(__dirname, '..', 'management_diagnostics.js'), 'utf8'));
 const key = 'cpa-account-concurrency-impace.management-key';
+const addressKey = 'cpa-account-concurrency-impace.management-address';
 const legacyKey = 'cpa-account-concurrency.management-key';
 const storage = map => ({getItem: key => map.get(key), setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key)});
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -61,6 +62,64 @@ test('leaving discards the in-memory key without deleting the selected storage',
   }
 });
 
+test('CPA addresses stay paired with their keys across storage choices, page changes and clearing', () => {
+  const session = new Map(), persistent = new Map(), events = new Map();
+  const context = {sessionStorage: storage(session), localStorage: storage(persistent), URL,
+    location: {pathname: '/cpamp/v0/resource/plugins/cpa-account-concurrency-impace/ui'},
+    addEventListener(name, callback) { events.set(name, callback); }};
+  const load = () => {
+    const page = {...context};
+    vm.runInNewContext(authSource + '\nglobalThis.auth = CPAAuth;', page);
+    context.auth = page.auth;
+  };
+  load();
+  assert.equal(context.auth.url('/v0/management/auth-files'), '/cpamp/v0/management/auth-files');
+  for (const remember of [false, true, false]) {
+    const base = remember ? 'https://cpa.example:8443/proxy' : 'http://cpa.example:8317/cpa';
+    context.auth.save('paired-test-key', remember, base + '/management.html');
+    const selected = remember ? persistent : session, other = remember ? session : persistent;
+    assert.equal(selected.get(addressKey), base);
+    assert.equal(selected.get(key), 'paired-test-key');
+    assert.equal(other.size, 0);
+    load();
+    assert.equal(context.auth.address(), base);
+    assert.equal(context.auth.read(), 'paired-test-key');
+    assert.equal(context.auth.remembered(), remember);
+    assert.equal(context.auth.url('/v8/management/config'), base + '/v8/management/config');
+    events.get('pagehide')();
+    assert.equal(context.auth.address(), '');
+    assert.equal(context.auth.read(), '');
+    assert.equal(selected.get(addressKey), base);
+    load();
+  }
+  context.auth.clear();
+  assert.equal(context.auth.address(), '');
+  assert.equal(session.size, 0);
+  assert.equal(persistent.size, 0);
+});
+
+test('a legacy session key never inherits a different persistent CPA address', () => {
+  const session = new Map([[key, 'session-key']]);
+  const persistent = new Map([[key, 'other-key'], [addressKey, 'http://other-cpa.example:8317']]);
+  const context = {sessionStorage: storage(session), localStorage: storage(persistent), URL};
+  vm.runInNewContext(authSource + '\nglobalThis.auth = CPAAuth;', context);
+  assert.equal(context.auth.read(), 'session-key');
+  assert.equal(context.auth.address(), '');
+  assert.equal(context.auth.url('/v0/management/auth-files'), '/v0/management/auth-files');
+});
+
+test('CPA address validation preserves the current connection and memory fallback supports another port', () => {
+  const context = {URL};
+  vm.runInNewContext(authSource + '\nglobalThis.auth = CPAAuth;', context);
+  assert.match(context.auth.save('memory-key', false, 'http://cpa.example:8317/'), /内存/);
+  assert.equal(context.auth.url('/v0/management/auth-files'), 'http://cpa.example:8317/v0/management/auth-files');
+  for (const base of ['not a URL', 'javascript:alert(1)', 'https://user:pass@cpa.example', 'https://cpa.example/?key=secret', 'https://cpa.example/#secret']) {
+    assert.throws(() => context.auth.save('replacement-key', false, base), /CPA 服务地址必须/);
+    assert.equal(context.auth.read(), 'memory-key');
+    assert.equal(context.auth.address(), 'http://cpa.example:8317');
+  }
+});
+
 class Element {
   constructor() { this.children = []; this.listeners = {}; this.value = ''; this.textContent = ''; this.checked = false; }
   append(child) { this.children.push(child); }
@@ -73,6 +132,7 @@ class Element {
 async function usage(options = {}) {
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Element()]));
   const session = new Map(options.noKey ? [] : [[key, 'usage-test-key']]), persistent = new Map();
+  if (!options.noKey && options.apiBase) session.set(addressKey, options.apiBase);
   const calls = [], timers = new Map(), events = new Map(), downloads = [], revoked = [];
   let nextTimer = 0, time = 0, reloaded = false;
   const context = {
@@ -80,7 +140,7 @@ async function usage(options = {}) {
     addEventListener(name, callback) { const handlers = events.get(name) || []; handlers.push(callback); events.set(name, handlers); },
     document: {getElementById: id => elements[id], createElement: () => new Element()},
     sessionStorage: storage(session), localStorage: storage(persistent), AbortController, Blob,
-    URL: {createObjectURL(blob) { downloads.push(blob); return 'blob:synthetic-diagnostics'; }, revokeObjectURL(url) { revoked.push(url); }},
+    URL: Object.assign(class extends URL {}, {createObjectURL(blob) { downloads.push(blob); return 'blob:synthetic-diagnostics'; }, revokeObjectURL(url) { revoked.push(url); }}),
     setTimeout(callback, delay) { const id = ++nextTimer; timers.set(id, {callback, at: time + delay}); return id; },
     clearTimeout(id) { timers.delete(id); },
     fetch(path, init) { return new Promise((resolve, reject) => { calls.push({path, init, resolve, reject}); }); },
@@ -363,15 +423,18 @@ test('counter-service failure displays unavailable values instead of a successfu
 });
 
 test('leaving during provider-name loading cancels the shared request and prevents late account data restoration', async () => {
-  const app = await usage();
-  app.calls[0].resolve(jsonResponse(providerSnapshot())); await settle();
-  assert.equal(app.calls.length, 2);
-  await app.event('pagehide');
-  assert.equal(app.calls[1].init.signal.aborted, true);
-  app.calls[1].resolve(jsonResponse(providerConfig())); await settle();
-  assert.equal(app.elements.accounts.children.length, 0);
-  assert.equal(app.elements['summary-total'].textContent, '--');
-  await app.advance(60000); assert.equal(app.calls.length, 2);
+  for (const reply of [jsonResponse(providerConfig()), {ok: false, status: 404}]) {
+    const app = await usage({apiBase: 'http://cpa.example:8317/cpa'});
+    app.calls[0].resolve(jsonResponse(providerSnapshot())); await settle();
+    assert.equal(app.calls.length, 2);
+    await app.event('pagehide');
+    assert.equal(app.calls[1].init.signal.aborted, true);
+    app.calls[1].resolve(reply); await settle();
+    assert.equal(app.elements.accounts.children.length, 0);
+    assert.equal(app.elements['summary-total'].textContent, '--');
+    await app.advance(60000);
+    assert.equal(app.calls.length, 2, 'a departed page started a fallback request with its old key');
+  }
 });
 
 test('provider connection names are rendered as text and never stored with upstream secrets', async () => {
@@ -385,4 +448,34 @@ test('provider connection names are rendered as text and never stored with upstr
   assert.doesNotMatch(visible, /dummy-upstream|dummy-header|dummy-url/);
   assert.doesNotMatch(JSON.stringify([...app.session, ...app.persistent]), /dummy-upstream|dummy-header|dummy-url/);
   assert.ok(app.calls.every(call => call.init.method === 'GET' && !call.init.body));
+});
+
+test('usage, provider names and diagnostic actions use the saved CPA port instead of the CPAMP page prefix', async () => {
+  const apiBase = 'http://cpa.example:8317/cpa';
+  const app = await usage({apiBase, prefix: '/cpamp'});
+  assert.equal(app.calls[0].path, apiBase + '/v0/management/plugins/cpa-account-concurrency-impace/usage');
+  app.calls[0].resolve(jsonResponse(providerSnapshot())); await settle();
+  assert.equal(app.calls[1].path, apiBase + '/v8/management/config');
+  app.calls[1].resolve(jsonResponse(providerConfig())); await settle();
+  assert.equal(app.elements['summary-total'].textContent, '1 / 5');
+  await app.toggle('diagnostics-panel', true);
+  const diagnosticsAPI = apiBase + '/v0/management/plugins/cpa-account-concurrency-impace/scheduler-diagnostics';
+  assert.equal(app.calls.at(-1).path, diagnosticsAPI);
+  app.calls.at(-1).resolve(jsonResponse(diagnosticStatus())); await settle();
+  app.elements['diagnostics-focus'].value = 'runtime-A';
+  await app.click('diagnostics-start');
+  assert.equal(app.calls.at(-1).path, diagnosticsAPI);
+  assert.equal(app.calls.at(-1).init.method, 'POST');
+  app.calls.at(-1).resolve(jsonResponse(diagnosticStatus({enabled: true, started_at: '2026-12-05T00:00:00Z', stored_events: 1})));
+  await settle();
+  await app.click('diagnostics-export');
+  assert.equal(app.calls.at(-1).path, diagnosticsAPI + '/export');
+  app.calls.at(-1).resolve(jsonResponse(diagnosticStatus({stored_events: 1}))); await settle();
+  assert.equal(app.downloads.length, 1);
+  for (const call of app.calls) {
+    assert.ok(call.path.startsWith(apiBase + '/'));
+    assert.equal(call.init.headers['X-Management-Key'], 'usage-test-key');
+    assert.equal(call.init.credentials, 'same-origin');
+    assert.equal(call.init.redirect, 'error');
+  }
 });

@@ -18,11 +18,13 @@
 <section id="management-auth" class="panel settings" aria-labelledby="key-title">
 <div class="section-heading"><h2 id="key-title">管理认证</h2></div>
 <form id="key-form" class="key-form">
+<label for="management-address">CPA 服务地址<input id="management-address" type="url" autocomplete="off" spellcheck="false" aria-describedby="address-note" placeholder="http://服务器地址:8317"></label>
 <label for="management-key">CPA 管理密钥<input id="management-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="key-note" placeholder="请输入管理密钥"></label>
 <label class="remember-key"><input id="remember-key" type="checkbox">在此浏览器长期记住</label>
 <div class="form-actions"><button id="save-key" class="primary" type="submit">连接</button><button id="clear-key" type="button">清除</button></div>
 </form>
-<details class="storage-details"><summary>密钥存储说明</summary><p id="key-note">默认仅保存在当前标签页，关闭后通常清除；浏览器恢复会话时可能恢复。勾选后才长期记住。同源脚本仍可读取；清除仅移除浏览器副本，不撤销 CPA 服务端密钥。旧版密钥副本在更新后清理。</p></details>
+<p id="address-note" class="key-message">CPAMP 与 CPA 使用不同端口时，请填写 CPA 的服务地址和端口。留空使用当前页面地址；支持反向代理路径前缀。</p>
+<details class="storage-details"><summary>连接存储说明</summary><p id="key-note">地址与密钥默认仅保存在当前标签页，关闭后通常清除；浏览器恢复会话时可能恢复。勾选后才长期记住。同源脚本仍可读取；清除仅移除浏览器副本，不撤销 CPA 服务端密钥。旧版密钥副本在更新后清理。</p></details>
 <p id="key-status" class="key-message" role="status" aria-live="polite"></p>
 </section>
 <section class="panel limits-panel" aria-labelledby="limits-title">
@@ -51,12 +53,12 @@
   // CPA keys saved configuration by the discovered library ID, which can differ
   // from this fork's metadata name when an older library filename is retained.
   const resource = globalThis.location?.pathname.match(/^(.*?)\/v0\/resource\/plugins\/([^/]+)\//);
-  const managementBase = (resource ? resource[1] : '') + '/v0/management';
+  const managementBase = '/v0/management';
   const configID = resource ? resource[2] : 'cpa-account-concurrency-impace';
   const configAPI = managementBase + '/plugins/' + configID + '/config';
   const runtimeAPI = managementBase + '/plugins/cpa-account-concurrency-impace/runtime-config';
   const runtimeAccountsAPI = managementBase + '/plugins/cpa-account-concurrency-impace/runtime-accounts';
-  const providersAPI = (resource ? resource[1] : '') + '/v8/management/config';
+  const providersAPI = '/v8/management/config';
   const authAPI = managementBase + '/auth-files';
   const el = id => document.getElementById(id);
   const status = el('status'), select = el('auth-id'), input = el('limit'), providerSelect = el('provider-filter');
@@ -70,7 +72,7 @@
   }
   function controls() {
     el('editor').disabled = busy || !current;
-    for (const id of ['save-key', 'clear-key', 'refresh', 'management-key', 'remember-key']) el(id).disabled = busy;
+    for (const id of ['save-key', 'clear-key', 'refresh', 'management-address', 'management-key', 'remember-key']) el(id).disabled = busy;
     el('reset-limit').disabled = !current || !own(current.limits, select.value);
     for (const button of el('overrides').querySelectorAll('button')) button.disabled = busy || !current;
   }
@@ -88,11 +90,11 @@
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response;
     try {
-      response = await fetch(path, {method, headers, credentials: 'same-origin', cache: 'no-store',
+      response = await fetch(CPAAuth.url(path), {method, headers, credentials: 'same-origin', cache: 'no-store',
         redirect: 'error', signal: AbortSignal.timeout(10000),
         body: body === undefined ? undefined : JSON.stringify(body)});
-    } catch (_) { throw new Error('无法连接 CPA 或请求超时，请刷新后核对配置。'); }
-    if (response.status === 401 || response.status === 403) throw new Error('管理认证失败，请检查管理密钥。');
+    } catch (_) { throw new Error('无法连接 CPA 或请求超时，请检查 CPA 服务地址、端口及跨域设置。'); }
+    if (response.status === 401 || response.status === 403) throw new Error('管理认证失败，请检查 CPA 服务地址和管理密钥。');
     if (response.status === 404) {
       const target = path === configAPI ? '插件配置（宿主 ID：' + configID + '）' :
         path === authAPI ? '认证账号列表' : path === providersAPI ? 'AI 提供商配置' :
@@ -289,21 +291,25 @@
     if (busy) return;
     const key = el('management-key').value.trim();
     if (!key) { status.textContent = '请输入 CPA 管理密钥。'; return; }
-    try { el('key-status').textContent = CPAAuth.save(key, el('remember-key').checked); }
-    catch (_) { status.textContent = '无法清理浏览器旧密钥，请先清除站点数据。'; return; }
+    try {
+      el('key-status').textContent = CPAAuth.save(key, el('remember-key').checked, el('management-address').value);
+      el('management-address').value = CPAAuth.address();
+    }
+    catch (error) { status.textContent = error.message || '无法保存管理连接，请先清除站点数据。'; return; }
     run(load);
   });
   el('clear-key').addEventListener('click', () => {
     if (busy) return;
     try { CPAAuth.clear(); }
     catch (_) { status.textContent = '当前浏览器无法清除管理密钥。'; return; }
-    el('management-key').value = ''; el('remember-key').checked = false; run(load);
+    el('management-address').value = ''; el('management-key').value = ''; el('remember-key').checked = false; run(load);
   });
+  el('management-address').value = CPAAuth.address();
   el('management-key').value = readKey();
   el('remember-key').checked = CPAAuth.remembered();
   el('key-status').textContent = CPAAuth.warning();
   globalThis.addEventListener('pagehide', () => {
-    el('management-key').value = ''; el('remember-key').checked = false;
+    el('management-address').value = ''; el('management-key').value = ''; el('remember-key').checked = false;
   });
   globalThis.addEventListener('pageshow', event => {
     if (event.persisted) globalThis.location.reload();

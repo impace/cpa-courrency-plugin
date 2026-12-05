@@ -38,7 +38,7 @@ const CPADiagnostics = function({api, readKey}) {
         init.method='POST';init.headers['Content-Type']='application/json';
         init.body=JSON.stringify(action==='start'?{action,focus_auth_id:select.value}:{action});
       }
-      const response=await fetch(api+(action==='export'?'/export':''),init);
+      const response=await fetch(CPAAuth.url(api+(action==='export'?'/export':'')),init);
       if(version!==generation)return;
       if(response.status===401||response.status===403){retry=false;message='管理认证失败，请到账号并发配置页重新设置。';throw new Error('authentication')}
       if(!response.ok){message='诊断操作未确认（HTTP '+response.status+'）；请刷新状态后再试。';throw new Error('http')}
