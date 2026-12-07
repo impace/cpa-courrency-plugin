@@ -6,6 +6,25 @@ published checksums; no local SDK checkout or module replacement is used.
 
 ## 当前开发状态
 
+2026-12-07 后续容量优化（当前交付）：新增 `scheduler_across_priorities` 能力声明，
+跨层级容量降级及有界等待；策略标记 `priority_failover_round_robin_v3`。
+复核用户提供的 CPA v8.1.17 源码确认宿主已经支持该声明，未修改宿主源码。
+宿主 `sdk/cliproxy/auth`、`internal/pluginhost` 的 `AcrossPriorities` 回归均通过。
+插件通过全量 Go 测试、竞态检测、vet、52 项 Node 测试和九组 Linux 原生 ABI 验证，
+包括三个优先级 9 满额后使用两个 7、释放后回到 9、等待超时和声明序列化。
+另验证释放后等待成功、严格绑定不切换、96 请求竞争一个名额、64 等待者限制、
+大等待配置封顶及计数服务异常不降级。当前 Linux amd64 产物位于 `dist/priority-failover-v3/`。
+宿主能力测试与真实插件 ABI 测试分别执行；尚未运行真实 CPA/供应商端到端流量，
+未部署、未发布、未重建 Windows DLL。此前 v2 产物不包含本段优化。
+
+2026-12-07 全部已限流池轮询修复：当前源码通过 Go 全量测试、竞态检测、vet、
+52 项 Node 页面测试和八组 Linux 原生 ABI 检查；已构建 Linux amd64 动态库。
+新增回归验证五账号快速完成后持续轮询、候选重排、不同未满占用公平性、满额跳过及释放恢复。
+修复前，不同占用回归出现 100 次全部选择首个空闲账号；修复后五账号各 20 次。
+诊断策略标记为 `priority_aware_round_robin_v2`，全部已限流池原因是 `limited_round_robin`。
+产物位于 `dist/round-robin-v2/linux-amd64/`；本轮未部署真实 CPA、未重建 Windows DLL，
+也未验证真实供应商流量。以下旧版本记录不替代本轮验证范围。
+
 目标版本为 `v0.1.10`，尚未发布。改动范围、相对原有实现的调整及原因见
 [中文变更记录](CHANGELOG.md)。目前已完成单元测试、竞态检测、静态检查、
 Linux amd64 动态库和 Windows amd64 DLL 构建及两平台原生 ABI 加载验证；

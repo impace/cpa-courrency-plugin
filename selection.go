@@ -10,11 +10,11 @@ import (
 
 const (
 	maxMixedPoolCursors = 1024
-	schedulerPolicy     = "priority_aware_mixed_round_robin_v1"
+	schedulerPolicy     = "priority_failover_round_robin_v3"
 )
 
-// Mixed pools cannot compare real occupancy: unlisted accounts are deliberately
-// not counted. Rotate eligible accounts instead of treating "unknown" as zero.
+// Both limited and mixed pools rotate eligible accounts. Completion releases
+// capacity without resetting the turn; unlisted occupancy remains unknown.
 // Cursors are independent of candidate order and other pools, and bounded by LRU.
 // Only fixed-size fingerprints are retained; no credential IDs or request data.
 var mixedRotation mixedPoolRotation

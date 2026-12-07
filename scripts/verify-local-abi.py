@@ -96,7 +96,8 @@ def verify(library_path):
 
     try:
         config = b"authority: local\naccount_limits: {a: 1, b: 1}\nwarm_reserved_slots: 0\nwait_timeout: 2ms\n"
-        call("plugin.register", {"schema_version": 4, "config_yaml": base64.b64encode(config).decode("ascii")})
+        registration = call("plugin.register", {"schema_version": 4, "config_yaml": base64.b64encode(config).decode("ascii")})
+        assert registration["capabilities"]["scheduler_across_priorities"] is True, registration
 
         def runtime_config(path):
             response = call("management.handle", {"Method": "GET", "Path": path})
@@ -221,6 +222,26 @@ def verify(library_path):
         assert not pick({}, ["unlisted"])["Handled"]
         assert not after("abi-empty", {}, "unlisted")["Terminate"]
         print("PASS: native ABI unlisted accounts and empty policy bypass limits")
+        config = b"account_limits: {a: 1, b: 1, c: 1, d: 1, e: 1}\nwait_timeout: 20ms\n"
+        call("plugin.reconfigure", {"schema_version": 4, "config_yaml": base64.b64encode(config).decode("ascii")})
+        candidates = [{"ID": account, "Priority": 9 if account in "abc" else 7} for account in "abcde"]
+        selected = []
+        for index in range(5):
+            request_id = f"abi-tier-{index}"
+            headers = before(request_id)
+            result = call("scheduler.pick", {"Options": {"Headers": headers}, "Candidates": candidates})
+            selected.append(result["AuthID"])
+            assert not after(request_id, headers, result["AuthID"])["Terminate"]
+        assert set(selected[:3]) == set("abc") and set(selected[3:]) == set("de"), selected
+        overflow = before("abi-tier-full")
+        call("scheduler.pick", {"Options": {"Headers": overflow}, "Candidates": candidates}, error_code="account_concurrency_limit")
+        finish("abi-tier-0")
+        recovered = before("abi-tier-recovered")
+        result = call("scheduler.pick", {"Options": {"Headers": recovered}, "Candidates": candidates})
+        assert result["AuthID"] == selected[0], result
+        for request_id in [*(f"abi-tier-{index}" for index in range(5)), "abi-tier-full", "abi-tier-recovered"]:
+            finish(request_id)
+        print("PASS: native ABI cross-priority capability, 9-to-7 failover, bounded rejection and return to 9")
         call("plugin.quiesce", {})
     finally:
         api.shutdown()

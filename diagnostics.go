@@ -72,10 +72,14 @@ type diagnosticEvent struct {
 	StrictAffinity       bool                  `json:"strict_affinity"`
 	RoundRobinStartRef   string                `json:"round_robin_start_ref,omitempty"`
 	HighestHostPriority  *int                  `json:"highest_host_priority,omitempty"`
+	SelectedHostPriority *int                  `json:"selected_host_priority,omitempty"`
 	PreviousLeasePresent bool                  `json:"previous_lease_present"`
 	PreviousAccountRef   string                `json:"previous_account_ref,omitempty"`
 	SelectedLimit        int                   `json:"selected_limit"`
 	AdmissionPath        string                `json:"admission_path,omitempty"`
+	CapacityWaitMS       int64                 `json:"capacity_wait_ms,omitempty"`
+	CapacityRetries      int                   `json:"capacity_retries,omitempty"`
+	CapacityWaitOutcome  string                `json:"capacity_wait_outcome,omitempty"`
 }
 
 type diagnosticSnapshot struct {

@@ -325,7 +325,7 @@ func TestHostHigherUnlistedPriorityDelegatesToCPA(t *testing.T) {
 	_, _ = complete(mustJSON(map[string]string{"RequestID": "higher-unlimited"}))
 }
 
-func TestHostPriorityDoesNotSilentlyDowngradeWhenFull(t *testing.T) {
+func TestHostPriorityFallsBackToSuppliedLowerTierWhenFull(t *testing.T) {
 	diagnosticsFixture(t)
 	for i := 0; i < 5; i++ {
 		id := fmt.Sprintf("priority-held-%d", i)
@@ -337,8 +337,8 @@ func TestHostPriorityDoesNotSilentlyDowngradeWhenFull(t *testing.T) {
 	response, err := priorityPick(t, "priority-overflow", []pluginapi.SchedulerAuthCandidate{
 		{ID: "unlimited", Priority: 0}, {ID: "limited", Priority: 100},
 	})
-	if diagnosticErrorCode(err) != "account_concurrency_limit" || response.AuthID != "" {
-		t.Fatalf("full higher tier silently selected a lower account: %#v %v", response, err)
+	if err != nil || response.AuthID != "unlimited" {
+		t.Fatalf("full higher tier did not use available lower account: %#v %v", response, err)
 	}
 	_, _ = complete(mustJSON(map[string]string{"RequestID": "priority-overflow"}))
 }

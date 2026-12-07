@@ -87,6 +87,7 @@ type registration struct {
 }
 type registrationCapabilities struct {
 	Scheduler                           bool `json:"scheduler"`
+	SchedulerAcrossPriorities           bool `json:"scheduler_across_priorities"`
 	RequestInterceptor                  bool `json:"request_interceptor"`
 	RequestInterceptorEnforcesAdmission bool `json:"request_interceptor_enforces_admission"`
 	RequestLifecyclePlugin              bool `json:"request_lifecycle_plugin"`
@@ -944,9 +945,9 @@ func pluginRegistration() registration {
 		// CPA's ConfigField has no read-only attribute. The account map is managed
 		// by the dedicated editor instead of exposing a second generic input.
 		{Name: "warm_reserved_slots", Type: pluginapi.ConfigFieldTypeInteger, Description: "为热请求预留的并发名额，默认 0，表示冷热请求共享全部名额；非零值必须小于每个账号的实际并发上限。账号名单请在“账号并发配置”页面管理。"},
-		{Name: "wait_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "并发名额已满时的最长准入等待时间，使用 Go 时长格式，例如 50ms；默认 50ms，不能为负数。"},
+		{Name: "wait_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "各优先级均满额时的准入等待窗口，例如 50ms；默认 50ms，不能为负数。调度等待另受 2s 回调上限及 64 个等待者限制。"},
 		{Name: "authority", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"local"}, Description: "并发计数范围，仅支持 local（当前 CPA 进程内）；多个 CPA 进程之间不共享计数。"},
-	}}, Capabilities: registrationCapabilities{Scheduler: true, RequestInterceptor: true, RequestInterceptorEnforcesAdmission: true, RequestLifecyclePlugin: true, ManagementAPI: true}}
+	}}, Capabilities: registrationCapabilities{Scheduler: true, SchedulerAcrossPriorities: true, RequestInterceptor: true, RequestInterceptorEnforcesAdmission: true, RequestLifecyclePlugin: true, ManagementAPI: true}}
 }
 
 func schedulerPick(raw []byte) (out []byte, resultErr error) {
@@ -1011,14 +1012,13 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 		}
 	}
 	trace.candidatesWithPriorities(ids, cfg, priorities, highestPriority, hasPriority)
-	// Respect the host priority tier before applying local capacity or rotation.
-	priorityIDs := ids[:0]
-	for _, id := range ids {
-		if priorities[id] == highestPriority {
-			priorityIDs = append(priorityIDs, id)
-		}
+	allIDs := ids
+	// Preserve lower tiers for capacity failover; every new attempt starts at the
+	// highest tier. The host remains responsible for supplying eligible accounts.
+	tiers := candidatePriorityTiers(ids, priorities)
+	if len(tiers) > 0 {
+		ids = tiers[0]
 	}
-	ids = priorityIDs
 	if len(ids) == 0 {
 		return nil, &AdmissionError{Code: "account_concurrency_limit", HTTPStatus: http.StatusServiceUnavailable, RetryAfter: defaultRetryAfter, Message: "no protected account is available"}
 	}
@@ -1039,7 +1039,7 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 	trace.affinity(hint, strict, warm)
 	if warm && hint != "" {
 		matched := false
-		for _, id := range ids {
+		for _, id := range allIDs {
 			if id == hint {
 				if cfg.limitFor(id) == 0 {
 					rs.selected = id
@@ -1062,10 +1062,14 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 	ctx, cancel := boundedAuthorityContext()
 	defer cancel()
 	if strict && hint != "" {
-		for _, id := range ids {
+		for _, id := range allIDs {
 			if id == hint {
-				lease, err := authority.TryAcquire(ctx, accountKey("cpa", id), cfg.limitFor(id), cfg.WarmReservedSlots, class)
-				trace.reserve(id, err)
+				trace.decide("strict_affinity", "", true)
+				_, lease, err := waitForSchedulerCapacity(ctx, cfg.WaitTimeout, trace, func(attemptCtx context.Context) (string, Lease, error) {
+					lease, err := authority.TryAcquire(attemptCtx, accountKey("cpa", id), cfg.limitFor(id), cfg.WarmReservedSlots, class)
+					trace.reserve(id, err)
+					return id, lease, err
+				})
 				if err != nil {
 					var capacity *AdmissionError
 					if errors.As(err, &capacity) && capacity.Code == "account_concurrency_limit" {
@@ -1075,6 +1079,10 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 				}
 				reservePending(requestID, id, lease)
 				rs.selected = id
+				if trace != nil {
+					level := priorities[id]
+					trace.event.SelectedHostPriority = &level
+				}
 				trace.decide("strict_affinity", id, true)
 				return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, AuthID: id})
 			}
@@ -1083,12 +1091,14 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 	if warm {
 		ids = preferHint(ids, hint)
 	}
-	reason := "occupancy_ranking"
+	reason := "limited_round_robin"
 	if unlisted {
 		reason = "mixed_round_robin"
 	}
 	trace.decide(reason, "", true)
-	selected, lease, err := chooseAndReserveObserved(ctx, authority, ids, cfg, class, trace)
+	selected, lease, err := waitForSchedulerCapacity(ctx, cfg.WaitTimeout, trace, func(attemptCtx context.Context) (string, Lease, error) {
+		return choosePriorityAndReserve(attemptCtx, authority, tiers, priorities, cfg, class, trace)
+	})
 	if err != nil {
 		return nil, authorityError(err)
 	}
@@ -1096,6 +1106,9 @@ func schedulerPick(raw []byte) (out []byte, resultErr error) {
 		reservePending(requestID, selected, lease)
 	}
 	rs.selected = selected
+	if priorities[selected] < highestPriority {
+		reason = "priority_capacity_fallback"
+	}
 	trace.decide(reason, selected, true)
 	return okEnvelope(pluginapi.SchedulerPickResponse{Handled: true, AuthID: selected})
 }

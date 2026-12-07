@@ -18,7 +18,7 @@ const CPADiagnostics = function({api, readKey}) {
     const reasons={manual:'已手动停止',expired:'已到 5 分钟，自动停止',configuration_changed:'运行配置已变化，诊断已停止',plugin_stopping:'插件正在停止'};
     const text=data.enabled?'诊断正在记录':reasons[data.stop_reason]||'诊断未开启';
     status.textContent=text+'；已记录 '+(data.total_events||0)+' 条，保留 '+(data.stored_events||0)+' 条，覆盖 '+(data.overwritten_events||0)+' 条。'
-      +(data.scheduler_policy==='priority_aware_mixed_round_robin_v1'?' 调度策略：保留宿主优先级，同组混合池轮询。':'')
+      +(data.scheduler_policy==='priority_failover_round_robin_v3'?' 调度策略：同组轮询，满额尝试宿主提供的低优先级候选，全部满额时短暂等待。':data.scheduler_policy==='priority_aware_round_robin_v2'?' 调度策略：保留宿主优先级，同组未满账号持续轮询。':data.scheduler_policy==='priority_aware_mixed_round_robin_v1'?' 调度策略：保留宿主优先级，同组混合池轮询。':'')
       +(data.focus?.account_ref?' 目标匿名编号：'+data.focus.account_ref+'（上限 '+data.focus.limit+'）。':'')
       +(data.scheduler_events?' 调度 '+data.scheduler_events+' 次，目标在候选池 '+data.focus_present_events+' 次、不在 '+data.focus_absent_events+' 次，插件选中目标 '+data.focus_selected_events+' 次。':'')
       +(data.started_at?' 再次开始会清除上一轮记录。':'');

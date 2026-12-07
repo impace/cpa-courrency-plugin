@@ -256,16 +256,13 @@ func rankCandidatesObserved(ctx context.Context, authority Authority, candidates
 		return nil, ErrAuthorityUnavailable
 	}
 	scores := make([]candidateScore, 0, len(candidates))
-	hasLimited, hasUnlisted := false, false
 	for i, id := range candidates {
 		limit, reserved := cfg.limitFor(id), cfg.WarmReservedSlots
 		if limit == 0 {
-			hasUnlisted = true
 			trace.observe(id, i, 0, false, true, "unlisted_not_counted")
 			scores = append(scores, candidateScore{index: i})
 			continue
 		}
-		hasLimited = true
 		key := accountKey("cpa", id)
 		u, err := authority.Snapshot(ctx, key, limit, reserved)
 		if err != nil {
@@ -286,18 +283,14 @@ func rankCandidatesObserved(ctx context.Context, authority Authority, candidates
 		trace.observe(id, i, u.InFlight, true, true, "below_capacity")
 		scores = append(scores, candidateScore{key: key, inFlight: u.InFlight, index: i})
 	}
-	if hasLimited && hasUnlisted && len(scores) > 0 {
+	// Occupancy determines eligibility, not preference: a fast account must not
+	// steal every turn merely because its previous request has already completed.
+	trace.roundRobin("")
+	if len(scores) > 0 {
 		start := mixedRotation.next(candidates, scores)
 		trace.roundRobin(candidates[scores[start].index])
 		rotateCandidateScores(scores, start)
-		return scores, nil
 	}
-	sort.SliceStable(scores, func(i, j int) bool {
-		if scores[i].inFlight != scores[j].inFlight {
-			return scores[i].inFlight < scores[j].inFlight
-		}
-		return scores[i].index < scores[j].index
-	})
 	return scores, nil
 }
 
